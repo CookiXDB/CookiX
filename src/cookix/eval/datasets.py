@@ -90,10 +90,26 @@ class RelExample:
         return tuple(r for _, r, _ in self.evidences)
 
 
+# HotpotQA and MuSiQue label *which* passages support an answer, never *how* one
+# entity relates to the next. Chains derived from them therefore carry this
+# placeholder instead of a real relation type.
+UNTYPED_RELATION = "linked_to"
+
+
 @dataclass
 class RelationalDataset:
     name: str
     examples: list[RelExample] = field(default_factory=list)
+    typed_relations: bool = True
+    """Whether ``evidences`` carry real relation labels.
+
+    ``False`` for datasets whose chains were reconstructed from passage-level
+    supervision (HotpotQA, MuSiQue). It exists to stop ``path_match`` being
+    reported for them: every edge would carry :data:`UNTYPED_RELATION`, so a
+    traversal would "match" the gold relation sequence trivially and score
+    1.000 while demonstrating nothing. Only 2Wiki, which is Wikidata-derived,
+    has the relation labels that metric needs.
+    """
 
     def __len__(self) -> int:
         return len(self.examples)
@@ -185,6 +201,140 @@ class BM25Retriever:
                 scored.append(Retrieved(self._ids[i], s))
         scored.sort(key=lambda r: r.score, reverse=True)
         return scored[:k]
+
+
+# --------------------------------------------------------------------------- #
+# Loaders for datasets without relation labels (HotpotQA, MuSiQue)
+#
+# Both give passage-level supervision — *which* paragraphs justify the answer —
+# and never the relation between one entity and the next. A chain can still be
+# reconstructed, but its edges are untyped, so these datasets test whether
+# traversal reaches the answer, not whether typed traversal does. See
+# `RelationalDataset.typed_relations`.
+# --------------------------------------------------------------------------- #
+def load_hotpotqa(path: str, limit: int | None = None) -> RelationalDataset:
+    """Load a HotpotQA split (``dev`` distractor or fullwiki) from its JSON file.
+
+    Chain reconstruction: ``supporting_facts`` names the paragraphs that justify
+    the answer, so the chain is taken as those titles in the order given, with a
+    final edge into the answer. Two caveats, both real:
+
+    * **The order is HotpotQA's, not necessarily the reasoning order.** The
+      dataset does not state which hop comes first; for ``bridge`` questions the
+      listed order usually follows it, and for ``comparison`` questions there is
+      no chain at all — two entities are compared in parallel.
+    * **The answer is often not an entity.** HotpotQA answers are spans ("Chief
+      of Protocol"), dates, or yes/no. Examples whose answer is not a graph node
+      are dropped by the harness, so the evaluable subset is a biased slice of
+      the dataset. The report shows how many survived; read that number before
+      reading the scores.
+    """
+    with open(path, encoding="utf-8") as fh:
+        raw = json.load(fh)
+    examples: list[RelExample] = []
+    for row in raw:
+        titles: list[str] = []
+        for fact in row.get("supporting_facts") or []:
+            title = fact[0] if isinstance(fact, (list, tuple)) else fact
+            if title not in titles:  # dedupe: one title, several sentences
+                titles.append(title)
+        answer = row.get("answer")
+        if not titles or not answer:
+            continue
+        # titles[0] -> titles[1] -> ... -> answer
+        chain = [
+            (a, UNTYPED_RELATION, b)
+            for a, b in zip(titles, titles[1:], strict=False)
+        ]
+        chain.append((titles[-1], UNTYPED_RELATION, answer))
+        examples.append(
+            RelExample(
+                qid=str(row.get("_id", len(examples))),
+                question=row["question"],
+                answer=answer,
+                qtype=row.get("type", "unknown"),
+                evidences=tuple(chain),
+                context=tuple(
+                    (title, " ".join(sents)) for title, sents in row.get("context", [])
+                ),
+            )
+        )
+        if limit is not None and len(examples) >= limit:
+            break
+    return RelationalDataset(
+        name="hotpotqa", examples=examples, typed_relations=False,
+    )
+
+
+def load_musique(path: str, limit: int | None = None) -> RelationalDataset:
+    """Load a MuSiQue split from its JSONL (or JSON array) file.
+
+    MuSiQue is the better fit of the two: ``question_decomposition`` gives an
+    *ordered* chain of sub-questions where each step's question references the
+    previous step's answer (``#1``), so the hop order is real rather than
+    inferred. The chain is built as
+
+        title(support of step 1) -> answer(step 1) -> answer(step 2) -> ...
+
+    taking the first step's supporting paragraph title as the head entity, which
+    is the closest thing the schema offers to an anchor. The relations are still
+    placeholders — MuSiQue never labels them.
+
+    Unanswerable examples (``answerable: false``) are skipped: they have no gold
+    answer entity to retrieve.
+    """
+    rows = _load_json_or_jsonl(path)
+    examples: list[RelExample] = []
+    for row in rows:
+        steps = row.get("question_decomposition") or []
+        answer = row.get("answer")
+        if not steps or not answer or row.get("answerable") is False:
+            continue
+
+        titles = {
+            para.get("idx"): para.get("title", "")
+            for para in row.get("paragraphs") or []
+        }
+        head = titles.get(steps[0].get("paragraph_support_idx"))
+        hops = [s.get("answer") for s in steps if s.get("answer")]
+        if not head or not hops:
+            continue
+
+        chain = [(head, UNTYPED_RELATION, hops[0])]
+        chain += [
+            (a, UNTYPED_RELATION, b)
+            for a, b in zip(hops, hops[1:], strict=False)
+        ]
+        examples.append(
+            RelExample(
+                qid=str(row.get("id", len(examples))),
+                question=row["question"],
+                answer=answer,
+                # MuSiQue ids encode the hop count ("2hop__...", "3hop1__...").
+                qtype=str(row.get("id", "")).split("__")[0] or "unknown",
+                evidences=tuple(chain),
+                context=tuple(
+                    (para.get("title", ""), para.get("paragraph_text", ""))
+                    for para in row.get("paragraphs") or []
+                ),
+            )
+        )
+        if limit is not None and len(examples) >= limit:
+            break
+    return RelationalDataset(
+        name="musique", examples=examples, typed_relations=False,
+    )
+
+
+def _load_json_or_jsonl(path: str) -> list[dict]:
+    """MuSiQue ships as JSONL; accept a plain JSON array too."""
+    with open(path, encoding="utf-8") as fh:
+        text = fh.read().strip()
+    if not text:
+        return []
+    if text[0] == "[":
+        return json.loads(text)
+    return [json.loads(line) for line in text.splitlines() if line.strip()]
 
 
 # --------------------------------------------------------------------------- #
@@ -348,15 +498,27 @@ def _answer_key(ex: RelExample) -> str:
     return normalise_entity(ex.answer)
 
 
+# Boolean answers are not entities, so retrieving them is not a meaningful task.
+_BOOLEAN_ANSWERS = frozenset({"yes", "no", "true", "false"})
+
+
 def _evaluable(ex: RelExample, nodes: set[str]) -> bool:
     """Keep examples whose answer is a graph entity and whose anchor exists.
 
     Comparison questions with yes/no answers are excluded — they are not an
     entity-retrieval target — and we report how many were dropped.
+
+    The boolean check is explicit rather than implied by graph membership. For
+    2Wiki it is redundant: its gold triples never carry "yes"/"no" as an object,
+    so such answers were already absent from ``nodes``. For chains rebuilt from
+    passage supervision it is not, because those append the answer as an edge
+    target — which would make the literal string "no" a node and then score
+    retrieving it.
     """
     a = ex.anchor
     return (
         a is not None
+        and _answer_key(ex) not in _BOOLEAN_ANSWERS
         and normalise_entity(a) in nodes
         and _answer_key(ex) in nodes
     )
@@ -449,7 +611,11 @@ def run_dataset_eval(
                 if anchor is not None else []
             )
             ranked = [Retrieved(r.object_id, -r.score) for r in results]
-            pm = _path_match(results, gold, ex.gold_relations)
+            # Only meaningful where the gold chain has real relation labels.
+            pm = (
+                _path_match(results, gold, ex.gold_relations)
+                if dataset.typed_relations else None
+            )
             rows[f"cookix-{m}"].add(ex, _hit(ranked, gold, k), _mrr(ranked, gold), pm)
 
     scores = [
@@ -471,6 +637,15 @@ def run_dataset_eval(
             f"'{linker}' entity linker, which recovered the gold head entity "
             f"{acc * 100:.1f}% of the time. CookiX's drop vs the oracle run is the "
             f"entity-linking cost — the honest open-domain frontier."
+        )
+    if not dataset.typed_relations:
+        note += (
+            f" This dataset has no relation labels, so its chains were rebuilt from "
+            f"passage-level supervision with a placeholder relation "
+            f"('{UNTYPED_RELATION}'). `path_match` is therefore **not reported** — "
+            f"every edge shares one relation, so any traversal would match the gold "
+            f"sequence trivially. hits@k and MRR remain valid; the typed-traversal "
+            f"claim cannot be tested here."
         )
     if dense_retriever is not None:
         note += (

@@ -28,6 +28,23 @@ All notable changes to CookiX are documented here. The format follows
   and the check was mutation-tested by restoring the old `hash()` call. Skips
   cleanly with instructions when the dataset is absent.
 
+- **HotpotQA and MuSiQue loaders** (`cookix eval --dataset {hotpotqa,musique}`,
+  `load_hotpotqa`, `load_musique`). Neither dataset labels relations — both give
+  passage-level supervision only — so chains are reconstructed: HotpotQA from
+  `supporting_facts` titles in the order given, MuSiQue from its *ordered*
+  `question_decomposition` (the better fit, since each sub-question references
+  the previous answer, so hop order is real rather than inferred). Edges carry a
+  placeholder `linked_to`.
+  `RelationalDataset.typed_relations=False` marks this, and **`path_match` is
+  suppressed** for such datasets: with one relation on every edge, any traversal
+  would match the gold sequence and report a meaningless 1.000. hits@k and MRR
+  stay valid. 2Wiki remains the only dataset that can test the typed claim.
+- **Boolean answers are excluded from scoring.** `_evaluable` now rejects
+  yes/no/true/false answers explicitly. Redundant for 2Wiki, whose gold triples
+  never carry them as an object — but not for reconstructed chains, which append
+  the answer as an edge target and so would have made the literal string "no" a
+  graph node and then scored retrieving it. Verified to leave 2Wiki's numbers
+  bit-identical.
 - **Dense-retriever baseline** (`cookix eval --dataset 2wiki --dense`,
   `cookix.eval.DenseRetriever`, `pip install "cookix[dense]"`). The comparison
   `docs/paper/CLAIMS.md` names as missing: every baseline so far was random,

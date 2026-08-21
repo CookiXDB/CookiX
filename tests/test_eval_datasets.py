@@ -1,17 +1,21 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import numpy as np
 import pytest
 
 from cookix.eval.datasets import (
+    UNTYPED_RELATION,
     BM25Retriever,
     DenseRetriever,
     _unit_rows,
     build_graph,
     link_anchor,
     load_2wiki,
+    load_hotpotqa,
+    load_musique,
     normalise_entity,
     run_dataset_eval,
     to_markdown_dataset,
@@ -189,3 +193,85 @@ def test_dense_without_the_optional_dependency_explains_the_install():
         pytest.skip("sentence-transformers is installed; the error path cannot fire")
     with pytest.raises(ImportError, match=r'cookix\[dense\]'):
         DenseRetriever({"a": "text"})
+
+
+# --------------------------------------------------------------------------- #
+# HotpotQA / MuSiQue. Neither dataset labels relations — they say *which*
+# passages support an answer, never *how* one entity relates to the next. The
+# chains are therefore reconstructed and untyped, which these tests pin down,
+# because the failure mode is silent: an untyped chain would score path_match
+# 1.000 (every edge shares one relation) and look like a triumph.
+# --------------------------------------------------------------------------- #
+HOTPOT = str(Path(__file__).parent / "fixtures" / "hotpotqa_sample.json")
+MUSIQUE = str(Path(__file__).parent / "fixtures" / "musique_sample.jsonl")
+
+
+def test_hotpotqa_builds_a_chain_from_supporting_facts():
+    ds = load_hotpotqa(HOTPOT)
+    assert ds.name == "hotpotqa"
+    assert ds.typed_relations is False
+    # The row with no supporting_facts has no chain and is dropped.
+    assert len(ds) == 2
+    ex = next(e for e in ds.examples if e.qid == "hp_bridge_1")
+    # A title appearing twice in supporting_facts is one node, not two.
+    assert ex.anchor == "Kiss and Tell (1945 film)"
+    assert [o for _, _, o in ex.evidences] == ["Richard Wallace", "Richard Wallace Sr."]
+    # Every relation is the placeholder — that is what typed_relations=False means.
+    assert set(ex.gold_relations) == {UNTYPED_RELATION}
+
+
+def test_musique_uses_the_ordered_decomposition():
+    ds = load_musique(MUSIQUE)
+    assert ds.name == "musique"
+    assert ds.typed_relations is False
+    # The unanswerable row is skipped.
+    assert len(ds) == 2
+    assert ds.type_counts() == {"2hop": 1, "3hop1": 1}
+    ex = next(e for e in ds.examples if e.qid.startswith("3hop1"))
+    # Head is the step-1 supporting paragraph's title; then each sub-answer.
+    assert ex.anchor == "Start Entity"
+    assert [o for _, _, o in ex.evidences] == ["Hop One", "Hop Two", "Final Answer"]
+
+
+def test_musique_accepts_a_json_array_as_well_as_jsonl(tmp_path):
+    rows = json.loads(
+        "[" + ",".join(
+            line for line in Path(MUSIQUE).read_text().splitlines() if line.strip()
+        ) + "]"
+    )
+    as_array = tmp_path / "musique.json"
+    as_array.write_text(json.dumps(rows))
+    assert len(load_musique(str(as_array))) == len(load_musique(MUSIQUE))
+
+
+def test_loaders_respect_limit():
+    assert len(load_hotpotqa(HOTPOT, limit=1)) == 1
+    assert len(load_musique(MUSIQUE, limit=1)) == 1
+
+
+def test_path_match_is_suppressed_for_untyped_datasets():
+    """The whole point of the typed_relations flag.
+
+    With a placeholder relation on every edge, any traversal matches the gold
+    relation sequence, so a reported path_match would be a meaningless 1.000.
+    """
+    for loader, path in ((load_hotpotqa, HOTPOT), (load_musique, MUSIQUE)):
+        report = run_dataset_eval(loader(path), k=5)
+        for score in report.scores:
+            assert "path_match" not in score.overall, f"{report.dataset}/{score.name}"
+        assert "not reported" in report.note
+        assert UNTYPED_RELATION in report.note
+
+    # 2Wiki has real relation labels, so it must still report it.
+    typed = run_dataset_eval(load_2wiki(FIXTURE), k=10)
+    cookix = next(s for s in typed.scores if s.name.startswith("cookix"))
+    assert "path_match" in cookix.overall
+
+
+def test_boolean_answers_are_not_retrieval_targets():
+    """A yes/no comparison answer must not become a graph node to retrieve."""
+    ds = load_hotpotqa(HOTPOT)
+    assert any(e.answer == "no" for e in ds.examples)  # it is loaded...
+    report = run_dataset_eval(ds, k=5)
+    assert report.n_examples == 2
+    assert report.n_evaluable == 1  # ...but excluded from scoring

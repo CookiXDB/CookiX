@@ -99,13 +99,21 @@ def _cmd_eval(args: argparse.Namespace) -> int:
         return 0
 
     if args.dataset:
-        from .eval import load_2wiki, run_dataset_eval, to_markdown_dataset
+        from .eval import (
+            load_2wiki,
+            load_hotpotqa,
+            load_musique,
+            run_dataset_eval,
+            to_markdown_dataset,
+        )
 
         if not args.path:
             print("error: --dataset requires --path to the dataset JSON "
                   "(e.g. 2WikiMultiHopQA dev.json). See ROADMAP.md Phase 6.")
             return 2
-        ds = load_2wiki(args.path, limit=args.limit)
+        loaders = {"2wiki": load_2wiki, "hotpotqa": load_hotpotqa,
+                   "musique": load_musique}
+        ds = loaders[args.dataset](args.path, limit=args.limit)
         report = run_dataset_eval(ds, k=args.k, oracle_anchor=not args.no_oracle,
                                   linker=args.linker, dense=args.dense,
                                   dense_model=args.dense_model,
@@ -217,8 +225,11 @@ def main(argv: list[str] | None = None) -> int:
     ev.add_argument("--sizes", type=_size_list, default=None, metavar="N[,N…]",
                     help="with --scale: object counts to measure, comma-separated "
                          "(default: 1000,5000,20000)")
-    ev.add_argument("--dataset", choices=["2wiki"],
-                    help="evaluate on an external multi-hop QA dataset vs BM25")
+    ev.add_argument("--dataset", choices=["2wiki", "hotpotqa", "musique"],
+                    help="evaluate on an external multi-hop QA dataset vs BM25. "
+                         "Only 2wiki has relation labels; hotpotqa and musique "
+                         "chains are rebuilt from passage supervision, so they "
+                         "report hits@k/MRR but not path_match")
     ev.add_argument("--path", help="path to the dataset JSON (with --dataset)")
     ev.add_argument("--limit", type=int, default=None,
                     help="cap the number of dataset examples (with --dataset)")

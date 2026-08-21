@@ -35,6 +35,7 @@ says so in its own words rather than leaving a gap a reader will fill in generou
 | "Any embedding exhibits a semantic gap for directed relations" | False. Holds for **metric-ranked** retrieval only. Asymmetric scorers — TransE, ComplEx, RotatE — are not metrics and escape it. Cite them. |
 | "Precision collapse makes vector retrieval fail" | Concentration of measure applies to **isotropic** data. Learned embeddings are anisotropic and concentrate near low-dimensional manifolds, which is why cosine works at n=3072. Asymptotic caution, not observed failure mode. |
 | "Handles 10⁵ objects" | 5×10⁴ measured. |
+| "Validated on three multi-hop datasets" | Loaders exist for three; only 2Wiki has been run. And HotpotQA/MuSiQue cannot test the *typed* traversal claim at all — they carry no relation labels, so their chains are untyped reconstructions. Three datasets for hits@k, one for `path_match`. |
 | "Rust core, Python bindings" | No Rust exists. Pure Python over NetworkX. A Rust hot-path core is unstarted. |
 | "HNSW over persistence diagrams" | It is cosine LSH. |
 | "Uses a small local LLM for extraction" | Rule-based keyword extractor, or an API-backed extractor. No local model. |
@@ -61,7 +62,13 @@ says so in its own words rather than leaving a gap a reader will fill in generou
 3. **LLM extractor, quantified.** How much of the 0.444 recall ceiling it recovers.
 4. **Neural stalks for the sheaf probe.** The one substantive untried variable in the
    negative result; the harness takes them as a drop-in.
-5. **HotpotQA and MuSiQue loaders.** One external dataset is not enough to generalise.
+5. **HotpotQA and MuSiQue, keyed runs.** Loaders shipped (`--dataset
+   {hotpotqa,musique}`), never run on the real splits. Note what they can and cannot
+   settle: neither dataset labels relations, so their chains are rebuilt from passage
+   supervision with a placeholder edge type. They can test whether traversal *reaches*
+   the answer (hits@k, MRR) but not whether **typed** traversal does — `path_match` is
+   suppressed for them, because with one relation on every edge it would score a
+   meaningless 1.000. 2Wiki remains the only dataset that can support the typed claim.
 
 ## Reproducing every number in the paper
 

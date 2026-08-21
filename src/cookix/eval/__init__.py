@@ -24,6 +24,7 @@ from .baselines import (
 )
 from .corpus import Corpus, EvalQuery, synthetic_corpus
 from .datasets import (
+    UNTYPED_RELATION,
     BM25Retriever,
     DatasetReport,
     DenseRetriever,
@@ -31,6 +32,8 @@ from .datasets import (
     RelExample,
     build_graph,
     load_2wiki,
+    load_hotpotqa,
+    load_musique,
     run_dataset_eval,
     to_markdown_dataset,
 )
@@ -126,6 +129,9 @@ __all__ = [
     "RelationalDataset",
     "DatasetReport",
     "load_2wiki",
+    "load_hotpotqa",
+    "load_musique",
+    "UNTYPED_RELATION",
     "build_graph",
     "run_dataset_eval",
     "to_markdown_dataset",
