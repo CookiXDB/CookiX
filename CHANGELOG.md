@@ -22,7 +22,12 @@ All notable changes to CookiX are documented here. The format follows
   keeps completed results, and recording process max RSS alongside the
   `tracemalloc` peak. Doubles as Linux-aarch64 platform validation, which the CI
   matrix (x86 Linux, Windows, macOS-ARM) does not cover. The job also
-  regenerates the sheaf-probe result (`DATASET=/path/to/dev.json`), running it
+  runs the retrieval comparison against the dense bi-encoder across whichever of
+  2Wiki / HotpotQA / MuSiQue are present, in both the oracle and end-to-end
+  settings — encoding the entity paragraphs is the only stage a GH200
+  accelerates, and the numbers are identical on CPU. Each dataset skips or fails
+  independently, so one missing file or one bad run cannot cost the others. The
+  job also regenerates the sheaf-probe result (`DATASET=/path/to/dev.json`), running it
   under two `PYTHONHASHSEED` values and diffing — identical output is the
   evidence that the token-seed fix holds on real data and this platform's BLAS,
   and the check was mutation-tested by restoring the old `hash()` call. Skips

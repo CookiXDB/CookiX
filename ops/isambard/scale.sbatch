@@ -5,7 +5,7 @@
 #SBATCH --ntasks=1
 #SBATCH --gpus=1
 #SBATCH --cpus-per-task=8
-#SBATCH --time=02:00:00
+#SBATCH --time=04:00:00
 #SBATCH --output=cookix-scale-%j.out
 #SBATCH --error=cookix-scale-%j.out
 #
@@ -38,6 +38,17 @@
 #   DATASET=$PROJECTDIR/datasets/2wiki/dev.json sbatch ops/isambard/scale.sbatch
 #
 # Without it the probe stage is skipped and the scale ladder still runs.
+#
+# The job also runs the retrieval comparison against a dense bi-encoder — the
+# baseline CLAIMS.md records as never having been run — across whichever of
+# 2Wiki / HotpotQA / MuSiQue are present, in both the oracle and end-to-end
+# settings. Point HOTPOTQA and MUSIQUE at their dev files to include them:
+#
+#   DATASET=.../2wiki/dev.json HOTPOTQA=.../hotpotqa/dev.json \
+#     MUSIQUE=.../musique/dev.jsonl sbatch ops/isambard/scale.sbatch
+#
+# Encoding the entity paragraphs is the only stage a GPU accelerates. Shake the
+# job down first with EVAL_LIMIT=200 SIZES=1000,10000.
 
 set -euo pipefail
 
@@ -60,6 +71,12 @@ RESULTS="${RESULTS:-$SCRATCH/cookix-runs/scale-${SLURM_JOB_ID:-manual}}"
 # The 2Wiki dev split for the sheaf probe. Not vendored; see the header.
 DATASET="${DATASET:-${PROJECTDIR:-$SCRATCH}/datasets/2wiki/dev.json}"
 PROBE_DIM="${PROBE_DIM:-32}"   # the dim docs/paper/README.md cites
+# HotpotQA and MuSiQue, for the three-dataset retrieval comparison. Neither is
+# vendored either; each stage skips independently when its file is absent.
+HOTPOTQA="${HOTPOTQA:-${PROJECTDIR:-$SCRATCH}/datasets/hotpotqa/dev.json}"
+MUSIQUE="${MUSIQUE:-${PROJECTDIR:-$SCRATCH}/datasets/musique/dev.jsonl}"
+EVAL_K="${EVAL_K:-10}"
+EVAL_LIMIT="${EVAL_LIMIT:-}"    # cap examples while shaking the job down
 
 # Keep every cache off $HOME. Home is 100 GiB with a ~10M inode cap, and a full
 # home breaks SSH login outright — pip's cache alone can exhaust the inodes.
@@ -159,8 +176,84 @@ else
     echo "second seed written to sheaf-probe.seed-1.md (compare verdicts by hand)"
 fi
 
+echo "--- retrieval vs a dense bi-encoder (the stage that uses the GPU) ---"
+# This is the comparison docs/paper/CLAIMS.md lists as never having been run:
+# every baseline so far was random, TF-IDF or BM25, so "beats vector databases"
+# rested on TF-IDF standing in for the dense family. Encoding every entity
+# paragraph is the only part of this benchmark a GH200 helps with; the numbers
+# are identical on CPU, just slower.
+# Check pip's own status, not a pipeline's: `pip ... | tail` reports tail's exit
+# code, so a failed install would sail straight past a trailing `|| { ... }`.
+DENSE_UNAVAILABLE=""
+if ! python -m pip install --quiet -e "$REPO[dense]" \
+        > "$RESULTS/dense-install.log" 2>&1; then
+    tail -3 "$RESULTS/dense-install.log" | sed 's/^/    /'
+    echo "SKIPPED: could not install the dense extra on aarch64."
+    echo "  sentence-transformers pulls torch, and a CUDA build for aarch64+sm_90"
+    echo "  may need the NVIDIA index or a conda/Apptainer route. See"
+    echo "  references/software.md in the isambard-expert skill."
+    echo "  Full log: $RESULTS/dense-install.log"
+    DENSE_UNAVAILABLE=1
+fi
+
+DENSE_DEVICE="cpu"
+if [[ -z "$DENSE_UNAVAILABLE" ]]; then
+    # Ask torch what it can actually see, rather than assuming --gpus=1 means
+    # a usable CUDA build is installed. Falls back to CPU rather than failing.
+    DENSE_DEVICE=$(python - <<'PY'
+try:
+    import torch
+    if torch.cuda.is_available():
+        print("cuda")
+        import sys
+        print(f"  torch {torch.__version__} sees {torch.cuda.get_device_name(0)}",
+              file=sys.stderr)
+    else:
+        print("cpu")
+except Exception as exc:  # noqa: BLE001 - any failure means fall back
+    import sys
+    print("cpu")
+    print(f"  torch unusable ({exc}); encoding on CPU", file=sys.stderr)
+PY
+)
+    echo "dense device: $DENSE_DEVICE"
+fi
+
+if [[ -n "$DENSE_UNAVAILABLE" ]]; then
+  echo "  retrieval comparison skipped: no dense baseline available"
+else
+for spec in "2wiki:$DATASET" "hotpotqa:$HOTPOTQA" "musique:$MUSIQUE"; do
+    name="${spec%%:*}"; path="${spec#*:}"
+    if [[ ! -f "$path" ]]; then
+        echo "  $name: SKIPPED (no dataset at $path)"
+        continue
+    fi
+    echo "  $name: running (k=$EVAL_K, dense on $DENSE_DEVICE)"
+    # Oracle-linked, so this measures the reasoning engine; the non-oracle run
+    # below is the end-to-end number.
+    python -m cookix eval --dataset "$name" --path "$path" --k "$EVAL_K" \
+        ${EVAL_LIMIT:+--limit "$EVAL_LIMIT"} \
+        --dense --dense-device "$DENSE_DEVICE" \
+        > "$RESULTS/retrieval-$name-oracle.md" \
+        || { echo "    FAILED — see the log above"; continue; }
+
+    # Only 2Wiki has relation labels, so only it can carry the typed claim; the
+    # other two report hits@k/MRR with path_match suppressed by the loader.
+    python -m cookix eval --dataset "$name" --path "$path" --k "$EVAL_K" \
+        ${EVAL_LIMIT:+--limit "$EVAL_LIMIT"} \
+        --no-oracle --linker surface \
+        --dense --dense-device "$DENSE_DEVICE" \
+        > "$RESULTS/retrieval-$name-endtoend.md" \
+        || echo "    end-to-end run FAILED"
+done
+fi
+
 echo "--- results ---"
 cat "$RESULTS/scale.md"
+for f in "$RESULTS"/retrieval-*.md; do
+    [[ -f "$f" ]] || continue
+    echo; echo "### $(basename "$f")"; cat "$f"
+done
 if [[ -f "$RESULTS/sheaf-probe.md" ]]; then
     echo
     cat "$RESULTS/sheaf-probe.md"
