@@ -24,6 +24,22 @@ All notable changes to CookiX are documented here. The format follows
   matrix (x86 Linux, Windows, macOS-ARM) does not cover.
 
 ### Fixed
+- **The sheaf probe's numbers no longer depend on which process computed them.**
+  `text_stalks` derived each token's projection vector from
+  `hash((seed, token))`, but `hash()` on a `str` is salted per interpreter
+  (PYTHONHASHSEED) — so every stalk, residual and pooled AUC silently varied
+  between runs of the same command at a fixed `seed`. Measured on the test
+  fixture, placeholder pooled AUC ranged over **0.0 – 1.0** across processes.
+  Replaced with a BLAKE2b digest, stable across processes, platforms and Python
+  versions; verified under several `PYTHONHASHSEED` values and by a subprocess
+  regression test. **This affects every previously reported sheaf-probe number**
+  — the `--sheaf-probe` result in `docs/paper/CLAIMS.md` should be regenerated
+  before it is cited again.
+- **`auc` matches ties to a tolerance instead of exact equality.** It is a rank
+  statistic, so a pair separated by one ULP scored a whole unit differently from
+  an exact tie — and the residuals come from an SVD whose BLAS reduction order
+  is not fixed run to run. Ties are now `rel=1e-9`; genuine gaps still score
+  outright wins and losses (regression-tested at 1e-3 and at magnitude 1e6).
 - **`test_ablation_is_deterministic` no longer flakes on ULP noise.** It compared
   `SheafAblation` dataclasses with exact `==`, but the residuals run through
   `orthogonal_procrustes` -> SVD -> LAPACK, whose reduction order is not stable
@@ -33,6 +49,17 @@ All notable changes to CookiX are documented here. The format follows
   exactly; only floats get `rel=1e-9` — ~7 orders looser than the observed noise
   and ~7 tighter than a real break. Verified by mutation: unseeding the RNG
   still fails the test (1.390 vs 1.432).
+
+### Known issues
+- **The learned family's pooled AUC is still not reproducible when the
+  Procrustes fit is ill-conditioned.** On the tiny test fixture (4 training
+  edges, 1 test chain, dim 16) it varies between 0.125 and 0.375 across
+  identical calls: with near-tied singular values the orthogonal solution is
+  genuinely non-unique, so LAPACK may return a different valid map each time.
+  This is not the tie-tolerance issue above, and a tolerance cannot fix it. The
+  regime is already reported as `degenerate=True` / `UNRELIABLE`, so no cited
+  number rests on it, but the guard arguably ought to cover reproducibility
+  explicitly rather than only sample adequacy.
 
 ## [1.1.10] - 2026-05-29
 

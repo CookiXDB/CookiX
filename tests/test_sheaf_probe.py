@@ -9,6 +9,9 @@ the identity control really does ignore relations, and that AUC is orientation-c
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -17,6 +20,7 @@ import pytest
 from cookix.eval import load_2wiki, run_sheaf_probe, text_stalks, to_markdown_sheaf_probe
 from cookix.eval.sheaf_probe import (
     Chain,
+    _token_seed,
     alias_keys,
     auc,
     build_entity_text,
@@ -24,6 +28,17 @@ from cookix.eval.sheaf_probe import (
     extract_chains,
     residual,
 )
+
+_SRC = str(Path(__file__).resolve().parent.parent / "src")
+
+
+def _in_subprocess(code: str, hash_seed: str) -> str:
+    """Run ``code`` in a fresh interpreter with a chosen PYTHONHASHSEED."""
+    env = dict(os.environ, PYTHONHASHSEED=hash_seed)
+    env["PYTHONPATH"] = _SRC + os.pathsep + env.get("PYTHONPATH", "")
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True,
+                         text=True, check=True, env=env)
+    return out.stdout.strip()
 
 FIXTURE = Path(__file__).parent / "fixtures" / "twowiki_sample.json"
 
@@ -215,3 +230,60 @@ def test_test_chain_edges_are_withheld_from_map_learning(tmp_path):
     assert report.n_test_chains > 0
     assert report.n_train_edges > 0
     assert report.median_edges_per_relation > 0
+
+
+# --------------------------------------------------------------------------- #
+# Reproducibility: the probe's numbers must not depend on the process that
+# computed them. `hash()` on a str is salted per interpreter, so deriving the
+# per-token projection from it made every stalk, residual and AUC vary between
+# runs of the same command — a placeholder pooled AUC of 0.0 in one process and
+# 1.0 in another, at a fixed `seed`.
+# --------------------------------------------------------------------------- #
+def test_token_seed_does_not_depend_on_the_hash_seed():
+    code = (
+        "from cookix.eval.sheaf_probe import _token_seed;"
+        "print([_token_seed(0, t) for t in ('warsaw', 'film', 'director')])"
+    )
+    first = _in_subprocess(code, "0")
+    second = _in_subprocess(code, "424242")
+    assert first == second, "token seeds must not depend on PYTHONHASHSEED"
+
+
+def test_token_seed_is_stable_across_versions():
+    """Golden values: a regression to `hash()` changes these immediately."""
+    assert _token_seed(0, "warsaw") == 2661354762
+    assert _token_seed(3, "warsaw") == 1056050506
+    assert _token_seed(0, "film") == 583337741
+    # The seed must actually participate, or every seed gives the same stalks.
+    assert _token_seed(0, "warsaw") != _token_seed(1, "warsaw")
+
+
+def test_stalks_are_identical_across_processes():
+    """The end-to-end property the golden values only stand in for."""
+    code = (
+        "import numpy as np;"
+        "from cookix.eval.sheaf_probe import text_stalks;"
+        "s = text_stalks({'a': 'polish film director warsaw',"
+        " 'b': 'coral reef marine biology'}, dim=16);"
+        "print(sorted((k, round(float(v.sum()), 12)) for k, v in s.items()))"
+    )
+    assert _in_subprocess(code, "0") == _in_subprocess(code, "999")
+
+
+def test_auc_treats_float_noise_as_a_tie_but_still_discriminates():
+    """A rank statistic must not move a whole step on a last-bit difference.
+
+    The residuals come from an SVD whose reduction order BLAS does not fix, so
+    exact tie detection let float noise flip a pairwise comparison and shift the
+    reported AUC. Genuine gaps must still score as wins and losses outright.
+    """
+    assert auc([1.0], [1.0]) == 0.5  # exact tie, as before
+    assert auc([1.0], [1.0 + 2e-16]) == 0.5  # one ULP is a tie, not a win
+    assert auc([1.0], [1.0 - 2e-16]) == 0.5  # symmetric
+    # A real difference is unaffected: the tolerance is 1e-9 relative.
+    assert auc([1.0], [1.0 + 1e-3]) == 1.0
+    assert auc([1.0], [1.0 - 1e-3]) == 0.0
+    assert auc([0.1, 0.2], [0.8, 0.9]) == 1.0
+    # Tolerance is relative, so it scales with magnitude rather than vanishing.
+    assert auc([1e6], [1e6 + 1e-6]) == 0.5
+    assert auc([1e6], [1e6 + 1e3]) == 1.0
