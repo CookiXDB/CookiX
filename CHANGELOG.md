@@ -28,6 +28,18 @@ All notable changes to CookiX are documented here. The format follows
   and the check was mutation-tested by restoring the old `hash()` call. Skips
   cleanly with instructions when the dataset is absent.
 
+- **Dense-retriever baseline** (`cookix eval --dataset 2wiki --dense`,
+  `cookix.eval.DenseRetriever`, `pip install "cookix[dense]"`). The comparison
+  `docs/paper/CLAIMS.md` names as missing: every baseline so far was random,
+  TF-IDF or BM25, so "beats vector databases" rested on TF-IDF standing in for
+  the dense family — an argument, not a measurement. A bi-encoder is now scored
+  over exactly the same per-entity documents as BM25, so the comparison isolates
+  the retrieval model rather than the corpus. Ties break by id so a run is
+  reproducible; the encoder is injectable, so the logic is unit-tested without
+  the model or a GPU (mirroring `LLMEntityLinker`). `--dense-device cuda` moves
+  encoding to a GPU. **No number is claimed** — the keyed run needs the dataset
+  and model weights and has not happened.
+
 ### Fixed
 - **The sheaf probe's numbers no longer depend on which process computed them.**
   `text_stalks` derived each token's projection vector from

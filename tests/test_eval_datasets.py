@@ -2,8 +2,13 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import numpy as np
+import pytest
+
 from cookix.eval.datasets import (
     BM25Retriever,
+    DenseRetriever,
+    _unit_rows,
     build_graph,
     link_anchor,
     load_2wiki,
@@ -90,3 +95,97 @@ def test_report_renders_markdown_with_both_retrievers():
     assert "cookix-graph" in md
     assert "path_match" in md
     assert "Oracle entity-linking" in md
+
+
+# --------------------------------------------------------------------------- #
+# Dense baseline. `docs/paper/CLAIMS.md` lists "beats vector databases" as a
+# claim that cannot be made because no dense retriever had ever been
+# benchmarked. These tests cover the retriever's logic without the model, so the
+# only thing the keyed run adds is the encoder's quality.
+# --------------------------------------------------------------------------- #
+def _stub_encoder(dim: int = 64):
+    """Deterministic bag-of-words hashing — stands in for a neural encoder.
+
+    Uses a stable hash rather than `hash()`, which is salted per process and
+    would make these assertions depend on which interpreter ran them.
+    """
+    import hashlib
+
+    def encode(texts: list[str]) -> np.ndarray:
+        out = np.zeros((len(texts), dim))
+        for i, text in enumerate(texts):
+            for word in text.lower().split():
+                h = hashlib.blake2b(word.encode(), digest_size=4).digest()
+                out[i, int.from_bytes(h, "little") % dim] += 1.0
+        return out
+
+    return encode
+
+
+def test_dense_ranks_the_semantically_closest_document_first():
+    docs = {
+        "paris": "capital city of france",
+        "berlin": "capital city of germany",
+        "reef": "coral marine biology ocean",
+    }
+    dense = DenseRetriever(docs, encoder=_stub_encoder())
+    assert dense.retrieve_ids("coral marine biology", 3)[0].object_id == "reef"
+    assert dense.retrieve_ids("france capital", 3)[0].object_id == "paris"
+
+
+def test_dense_respects_k_and_returns_descending_scores():
+    docs = {f"d{i}": f"document number {i} text" for i in range(10)}
+    ranked = DenseRetriever(docs, encoder=_stub_encoder()).retrieve_ids("document text", 4)
+    assert len(ranked) == 4
+    assert [r.score for r in ranked] == sorted((r.score for r in ranked), reverse=True)
+
+
+def test_dense_is_reproducible_and_breaks_ties_deterministically():
+    """Identical documents tie exactly; the order must not be arbitrary."""
+    docs = {"b": "same text", "a": "same text", "c": "same text"}
+    dense = DenseRetriever(docs, encoder=_stub_encoder())
+    first = [r.object_id for r in dense.retrieve_ids("same text", 3)]
+    second = [r.object_id for r in dense.retrieve_ids("same text", 3)]
+    assert first == second == ["a", "b", "c"]  # tie broken by id, not insertion
+
+
+def test_dense_handles_an_empty_corpus_and_empty_documents():
+    assert DenseRetriever({}, encoder=_stub_encoder()).retrieve_ids("q", 5) == []
+    # An empty document encodes to a zero vector; cosine must not be NaN.
+    ranked = DenseRetriever({"a": "", "b": "real words"},
+                            encoder=_stub_encoder()).retrieve_ids("real", 2)
+    assert all(not np.isnan(r.score) for r in ranked)
+
+
+def test_unit_rows_normalises_and_leaves_zero_rows_alone():
+    out = _unit_rows(np.array([[3.0, 4.0], [0.0, 0.0]]))
+    assert np.allclose(np.linalg.norm(out[0]), 1.0)
+    assert np.allclose(out[1], 0.0)  # zero row stays zero rather than becoming NaN
+
+
+def test_dense_appears_as_its_own_row_in_the_report():
+    ds = load_2wiki(FIXTURE)
+    report = run_dataset_eval(ds, k=10, dense_encoder=_stub_encoder())
+    names = [s.name for s in report.scores]
+    assert "dense" in names and "bm25" in names
+    # It must be scored on the same documents, so it is comparable to BM25.
+    assert "dense bi-encoder" in report.note
+    md = to_markdown_dataset(report)
+    assert "| dense |" in md
+
+
+def test_dense_is_absent_unless_asked_for():
+    """The default run must not change, and must not import the optional model."""
+    report = run_dataset_eval(load_2wiki(FIXTURE), k=10)
+    assert "dense" not in [s.name for s in report.scores]
+
+
+def test_dense_without_the_optional_dependency_explains_the_install():
+    try:
+        import sentence_transformers  # noqa: F401
+    except ImportError:
+        pass
+    else:
+        pytest.skip("sentence-transformers is installed; the error path cannot fire")
+    with pytest.raises(ImportError, match=r'cookix\[dense\]'):
+        DenseRetriever({"a": "text"})

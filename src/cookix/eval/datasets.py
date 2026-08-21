@@ -43,6 +43,8 @@ import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 
+import numpy as np
+
 from .. import connect
 from .baselines import Retrieved
 
@@ -186,6 +188,90 @@ class BM25Retriever:
 
 
 # --------------------------------------------------------------------------- #
+# Dense baseline: a neural bi-encoder over the same paragraph text
+# --------------------------------------------------------------------------- #
+class DenseRetriever:
+    """Dense bi-encoder retrieval over per-entity paragraph text.
+
+    This is the baseline `docs/paper/CLAIMS.md` lists as missing: every
+    comparison so far has been against random, TF-IDF and BM25, so the claim
+    "beats vector databases" has never been *measured* — TF-IDF standing in for
+    the dense family was an argument, not a measurement. This is that family for
+    real: embed each entity's paragraph, embed the question, rank by cosine.
+
+    It is the same shape as :class:`BM25Retriever` — text in, ranked entity ids
+    out — and shares its blind spot: it scores topical proximity, so a multi-hop
+    answer that is never lexically *or* semantically adjacent to the question is
+    exactly what it cannot reach. Whether that blind spot is large enough for
+    typed traversal to win is the open question this baseline exists to settle.
+
+    The real encoder needs ``pip install "cookix[dense]"``; ``encoder`` is
+    injectable so the logic is testable without the model or a GPU (mirroring
+    :class:`~cookix.eval.linking.LLMEntityLinker`). Pass ``device="cuda"`` to
+    encode on a GPU — the only part of this benchmark that wants one.
+    """
+
+    name = "dense"
+
+    def __init__(
+        self,
+        docs: dict[str, str],
+        model: str = "sentence-transformers/all-MiniLM-L6-v2",
+        encoder: object | None = None,
+        batch_size: int = 64,
+        device: str | None = None,
+    ) -> None:
+        self._ids = list(docs)
+        if encoder is not None:
+            self._encode = encoder  # injectable: tests pass a deterministic stub
+        else:  # pragma: no cover - needs the optional model + weights
+            try:
+                from sentence_transformers import SentenceTransformer
+            except ImportError as exc:
+                raise ImportError(
+                    'DenseRetriever requires sentence-transformers. '
+                    'Install with: pip install "cookix[dense]"'
+                ) from exc
+            st = SentenceTransformer(model, device=device)
+
+            def _encode(texts: list[str]):
+                return st.encode(
+                    texts, batch_size=batch_size, convert_to_numpy=True,
+                    normalize_embeddings=True, show_progress_bar=False,
+                )
+
+            self._encode = _encode
+
+        if self._ids:
+            self._mat = _unit_rows(np.asarray(
+                self._encode([docs[i] for i in self._ids]), dtype=np.float64
+            ))
+        else:
+            self._mat = np.zeros((0, 0))
+
+    def retrieve_ids(self, question: str, k: int) -> list[Retrieved]:
+        if not self._ids:
+            return []
+        q = _unit_rows(np.asarray(self._encode([question]), dtype=np.float64))[0]
+        scores = self._mat @ q
+        # Break ties by id, so a run is reproducible rather than dependent on
+        # whatever order the encoder's float noise happens to produce.
+        order = sorted(range(len(self._ids)), key=lambda i: (-scores[i], self._ids[i]))
+        return [Retrieved(self._ids[i], float(scores[i])) for i in order[:k]]
+
+
+def _unit_rows(mat: np.ndarray) -> np.ndarray:
+    """L2-normalise each row, so a dot product is a cosine.
+
+    Applied even when the encoder already normalises: an injected stub should not
+    have to, and a zero row must not become NaN.
+    """
+    mat = np.atleast_2d(mat)
+    norms = np.linalg.norm(mat, axis=1, keepdims=True)
+    return mat / np.where(norms == 0.0, 1.0, norms)
+
+
+# --------------------------------------------------------------------------- #
 # Build the knowledge graph from gold evidence triples
 # --------------------------------------------------------------------------- #
 def _slug(relation: str) -> str:
@@ -297,6 +383,10 @@ def run_dataset_eval(
     max_hops: int = 4,
     oracle_anchor: bool = True,
     linker: str = "surface",
+    dense: bool = False,
+    dense_encoder: object | None = None,
+    dense_model: str = "sentence-transformers/all-MiniLM-L6-v2",
+    dense_device: str | None = None,
 ) -> DatasetReport:
     """Score CookiX traversal vs BM25 on multi-hop answer-entity retrieval.
 
@@ -313,7 +403,16 @@ def run_dataset_eval(
     }
     evaluable = [ex for ex in dataset.examples if _evaluable(ex, nodes)]
 
-    bm25 = BM25Retriever({key: entity_text.get(key, key) for key in nodes})
+    doc_map = {key: entity_text.get(key, key) for key in nodes}
+    bm25 = BM25Retriever(doc_map)
+
+    # The dense baseline scores the *same* documents as BM25, so the comparison
+    # isolates the retrieval model rather than the corpus.
+    dense_retriever = None
+    if dense or dense_encoder is not None:
+        dense_retriever = DenseRetriever(
+            doc_map, model=dense_model, encoder=dense_encoder, device=dense_device,
+        )
 
     entity_linker = None
     if not oracle_anchor:
@@ -321,6 +420,8 @@ def run_dataset_eval(
         entity_linker = make_linker(linker, nodes, entity_text)
 
     rows: dict[str, _Acc] = {"bm25": _Acc()}
+    if dense_retriever is not None:
+        rows["dense"] = _Acc()
     for m in modes:
         rows[f"cookix-{m}"] = _Acc()
     link_hits = 0  # how often the linker recovers the gold anchor (non-oracle)
@@ -337,6 +438,10 @@ def run_dataset_eval(
 
         bm = bm25.retrieve_ids(ex.question, k)
         rows["bm25"].add(ex, _hit(bm, gold, k), _mrr(bm, gold), path_match=None)
+
+        if dense_retriever is not None:
+            dn = dense_retriever.retrieve_ids(ex.question, k)
+            rows["dense"].add(ex, _hit(dn, gold, k), _mrr(dn, gold), path_match=None)
 
         for m in modes:
             results = (
@@ -366,6 +471,11 @@ def run_dataset_eval(
             f"'{linker}' entity linker, which recovered the gold head entity "
             f"{acc * 100:.1f}% of the time. CookiX's drop vs the oracle run is the "
             f"entity-linking cost — the honest open-domain frontier."
+        )
+    if dense_retriever is not None:
+        note += (
+            f" A dense bi-encoder baseline ({dense_model}) is scored over the same "
+            f"documents — the vector-database family, measured rather than argued."
         )
     return DatasetReport(
         dataset=dataset.name,

@@ -26,7 +26,7 @@ says so in its own words rather than leaving a gap a reader will fill in generou
 
 | Tempting claim | Why not |
 |---|---|
-| "Beats vector databases" | **No dense retriever has ever been benchmarked.** Baselines are random, TF-IDF, BM25. TF-IDF standing in for the dense family is an argument, not a measurement. |
+| "Beats vector databases" | **The dense baseline now exists but has not been run.** `cookix eval --dataset 2wiki --dense` scores a bi-encoder over the same documents as BM25; the code is unit-tested with an injected encoder, but no keyed run has happened (it needs the dataset and the model weights). Until that number is produced and reported, this stays unmeasured — the baseline existing is not the same as the comparison being made. |
 | "Beats BM25 end-to-end" | It does not. 0.378 vs 0.386 — parity, and only with the better linker. Say parity. |
 | "Strictly dominates vector retrieval for relational queries" | The advantage is conditional: `Prec ≲ ℓ · pʰ`. At measured p=0.444, ℓ=0.595 the condition **fails** (two-hop ≈ 0.117). State the condition or state nothing. |
 | "The topological layer improves retrieval" | It has never changed a metric outside noise on any benchmark. |

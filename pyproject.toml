@@ -47,12 +47,15 @@ sheaf = ["scipy>=1.10"]
 kuzu = ["kuzu>=0.4"]
 # LLM-based relation extraction for ingestion.
 llm = ["anthropic>=0.40"]
+# Dense bi-encoder baseline for the benchmark (the vector-database comparison).
+dense = ["sentence-transformers>=3.0"]
 # HTTP server + browser reasoning-path explorer UI (`cookix serve`).
 server = ["fastapi>=0.110", "uvicorn>=0.27", "pydantic>=2.0"]
 # Everything end users might want.
 all = [
     "ripser>=0.6", "persim>=0.3", "scipy>=1.10", "kuzu>=0.4", "anthropic>=0.40",
     "fastapi>=0.110", "uvicorn>=0.27", "pydantic>=2.0",
+    "sentence-transformers>=3.0",
 ]
 # Development + CI.
 dev = [

@@ -26,6 +26,7 @@ from .corpus import Corpus, EvalQuery, synthetic_corpus
 from .datasets import (
     BM25Retriever,
     DatasetReport,
+    DenseRetriever,
     RelationalDataset,
     RelExample,
     build_graph,
@@ -120,6 +121,7 @@ __all__ = [
     "run_load_test",
     "to_markdown_load",
     "BM25Retriever",
+    "DenseRetriever",
     "RelExample",
     "RelationalDataset",
     "DatasetReport",

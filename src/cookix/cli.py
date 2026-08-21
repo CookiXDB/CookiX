@@ -107,7 +107,9 @@ def _cmd_eval(args: argparse.Namespace) -> int:
             return 2
         ds = load_2wiki(args.path, limit=args.limit)
         report = run_dataset_eval(ds, k=args.k, oracle_anchor=not args.no_oracle,
-                                  linker=args.linker)
+                                  linker=args.linker, dense=args.dense,
+                                  dense_model=args.dense_model,
+                                  dense_device=args.dense_device)
         print(to_markdown_dataset(report))
         return 0
 
@@ -224,6 +226,14 @@ def main(argv: list[str] | None = None) -> int:
                     help="with --dataset: link the anchor (no oracle entity-linking)")
     ev.add_argument("--linker", choices=["surface", "bm25", "llm"], default="surface",
                     help="with --no-oracle: entity-linking strategy (llm needs an API key)")
+    ev.add_argument("--dense", action="store_true",
+                    help="with --dataset: also score a dense bi-encoder baseline "
+                         '(the vector-DB family; needs pip install "cookix[dense]")')
+    ev.add_argument("--dense-model", default="sentence-transformers/all-MiniLM-L6-v2",
+                    help="encoder for --dense (default: all-MiniLM-L6-v2)")
+    ev.add_argument("--dense-device", default=None, metavar="DEV",
+                    help="device for --dense, e.g. cuda — the one part of the "
+                         "benchmark a GPU helps")
     ev.set_defaults(func=_cmd_eval)
 
     lt = sub.add_parser("loadtest", help="load/soak-test the HTTP server with concurrent clients")
