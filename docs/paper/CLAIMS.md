@@ -20,7 +20,8 @@ says so in its own words rather than leaving a gap a reader will fill in generou
 | A dense retriever does **not** beat BM25 on this task | 0.400 vs 0.413, same run. TF-IDF/BM25 standing in for the dense family was a fair approximation after all — but that is now measured rather than assumed. |
 | Retrieval returns the justifying path; passage retrieval structurally cannot | `path_acc` 1.000 vs 0.000 (synthetic); `path_match` 0.579 vs n/a (2Wiki) |
 | Relation *typing* is reliable; free-text *coverage* is not | extraction relation accuracy 1.000, recall 0.444 — `cookix eval --extraction` |
-| Query latency is near-flat in graph size | 1.5 → 2.2 ms across 1k → 50k objects — `cookix eval --scale --sizes 1000,10000,50000` (bare `--scale` stops at 20k and cannot produce the 50k row) |
+| Query latency is near-flat in graph size | **0.897 → 1.490 ms across 1k → 10⁶ objects** — 1.66× for a 1000× larger graph, p95 within 5% of median at every rung. `cookix eval --scale --sizes 1000,10000,50000,200000,1000000`, job 6088982 on a GH200 node. Bare `--scale` stops at 20k. |
+| Handles 10⁶ objects on one node | 10⁶ objects / 4×10⁶ edges built in 69 s, 3121 MB traced, **8425 MB resident**, 674 q/s — same run. Quote the resident figure when sizing a deployment. |
 | The durable backend survives crashes, torn writes and concurrent writers | crash-recovery, rollback, concurrency-stress and fuzz test batteries |
 | A symmetric distance cannot represent an asymmetric relation | proved, for *metric-ranked* retrieval (see scope limits below) |
 
@@ -37,7 +38,8 @@ says so in its own words rather than leaving a gap a reader will fill in generou
 | "Learned maps cut residual by 48–62%, so the layer works" | That measurement fitted maps on data *generated to be sheaf-consistent*. It shows Procrustes recovers a linear map when a linear map made the data. It is not evidence of retrieval signal. |
 | "Any embedding exhibits a semantic gap for directed relations" | False. Holds for **metric-ranked** retrieval only. Asymmetric scorers — TransE, ComplEx, RotatE — are not metrics and escape it. Cite them. |
 | "Precision collapse makes vector retrieval fail" | Concentration of measure applies to **isotropic** data. Learned embeddings are anisotropic and concentrate near low-dimensional manifolds, which is why cosine works at n=3072. Asymptotic caution, not observed failure mode. |
-| "Handles 10⁵ objects" | 5×10⁴ measured. |
+| "Handles 10⁷ objects" | 10⁶ measured (was 5×10⁴). At the observed 3.1 KB/object traced and ~8.4 KB/object resident, 10⁷ would need ~84 GB resident — inside one node's 460 GB, but unmeasured, and ingest would be ~11 minutes. |
+| "Memory is ~3 KB/object" | That is the `tracemalloc` figure, which counts Python allocations only. Resident is ~8.4 KB/object — 2.7× higher at 10⁶. Quote resident for capacity planning. |
 | "Validated on three multi-hop datasets" | Loaders exist for three; only 2Wiki has been run. And HotpotQA/MuSiQue cannot test the *typed* traversal claim at all — they carry no relation labels, so their chains are untyped reconstructions. Three datasets for hits@k, one for `path_match`. |
 | "Rust core, Python bindings" | No Rust exists. Pure Python over NetworkX. A Rust hot-path core is unstarted. |
 | "HNSW over persistence diagrams" | It is cosine LSH. |

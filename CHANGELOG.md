@@ -6,6 +6,19 @@ All notable changes to CookiX are documented here. The format follows
 
 ## [Unreleased]
 
+### Measured (Isambard, job 6088982 — the full scale ladder)
+- **10⁶ objects, measured.** The ladder now runs 10³ → 10⁶ on one GH200 node:
+  median query latency **0.897 → 1.490 ms**, a 1.66× cost for a **1000×** larger
+  graph, with p95 within 5% of median at every rung. Ingest 69 s and 674 q/s at
+  10⁶. This retires the `CLAIMS.md` limitation *"Handles 10⁵ objects — 5×10⁴
+  measured"*, and replaces the README's 50× claim with three orders of magnitude.
+- **Provision from resident memory, not the traced peak.** At 10⁶ objects
+  `tracemalloc` reports 3121 MB while the process is **8425 MB** resident — 2.7×
+  higher, because `tracemalloc` counts only Python allocations. Sizing a
+  deployment from the traced column would under-provision it threefold. The
+  README table now carries both, and "memory is ~3 KB/object" is recorded in
+  `CLAIMS.md` as a figure that must not be quoted for capacity planning.
+
 ### Measured (Isambard, job 6088682 — GH200 node, aarch64)
 - **The dense-retriever comparison, finally run.** 2Wiki, 500 examples (453 evaluable),
   k=10, all-MiniLM-L6-v2. Oracle-linked: CookiX **0.578** vs dense **0.400** vs BM25

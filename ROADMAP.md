@@ -79,8 +79,9 @@ v0.2.0 is a sub-0.1 ms micro-benchmark on a 240-object corpus. Production means
 **Done:** a scaling benchmark (`cookix eval --scale`) and a real algorithmic
 optimization — **settle-once Dijkstra** (never re-expand a node once its
 minimum-cost path is fixed) with **early-exit** on a requested target. Result:
-query latency stays **near-flat (~1.5→2.2 ms) across a 50× graph-size increase**
-(1k→50k objects), because traversal cost is bounded by the local reachable
+query latency stays **near-flat (0.897→1.490 ms) across a 1000× graph-size
+increase** (1k→10⁶ objects, job 6088982 on a GH200 node), because traversal cost
+is bounded by the local reachable
 frontier (degree × hops), not total N; memory ~3 KB/object.
 
 **Deferred (honest):** the **Rust/PyO3 hot-path core** is *not built* — this
@@ -217,7 +218,7 @@ statement in the README. Released as `1.0.0` (classifier: Production/Stable).
 **How the v1.0 gate was met — honestly:**
 1. ✅ Phase 6 external results are published and defensible (hits@10 0.58 vs BM25
    0.39 on 2WikiMultiHopQA, oracle entity-linking).
-2. ◐ Phase 7 scale numbers are met (~2 ms to 50k objects); **the Rust core is
+2. ◐ Phase 7 scale numbers are met (1.49 ms at 10⁶ objects); **the Rust core is
    reclassified as a post-1.0 performance optimization** — it is not a
    correctness/safety requirement, and no Rust toolchain was available to build
    it here. This is the one gate criterion consciously relaxed, and it is
