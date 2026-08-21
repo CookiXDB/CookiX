@@ -30,6 +30,10 @@ echo "ladder:     ${SIZES:-1000,10000,50000,200000,1000000}"
 echo "submit dir: $SUBMIT_DIR"
 
 cd "$SUBMIT_DIR"
-sbatch --account="$ACCOUNT" \
-       --export=ALL,REPO="$REPO"${SIZES:+,SIZES="$SIZES"} \
-       "$HERE/scale.sbatch"
+# Slurm's --export list is itself comma-separated, so a comma-containing value
+# is silently split: --export=ALL,SIZES=1000,10000,50000 sets SIZES=1000 and
+# treats the rest as separate export items. That truncated the ladder to a
+# single rung. Export into this shell instead and let --export=ALL carry it.
+export REPO
+export SIZES="${SIZES:-}"
+sbatch --account="$ACCOUNT" --export=ALL "$HERE/scale.sbatch"
