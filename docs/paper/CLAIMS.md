@@ -18,7 +18,7 @@ says so in its own words rather than leaving a gap a reader will fill in generou
 | Typed traversal beats strong lexical retrieval on multi-hop questions **under oracle entity linking** | 2Wiki, hits@10 0.580 vs BM25 0.386, `path_match` 0.579 — `cookix eval --dataset 2wiki` |
 | Retrieval returns the justifying path; passage retrieval structurally cannot | `path_acc` 1.000 vs 0.000 (synthetic); `path_match` 0.579 vs n/a (2Wiki) |
 | Relation *typing* is reliable; free-text *coverage* is not | extraction relation accuracy 1.000, recall 0.444 — `cookix eval --extraction` |
-| Query latency is near-flat in graph size | 1.5 → 2.2 ms across 1k → 50k objects — `cookix eval --scale` |
+| Query latency is near-flat in graph size | 1.5 → 2.2 ms across 1k → 50k objects — `cookix eval --scale --sizes 1000,10000,50000` (bare `--scale` stops at 20k and cannot produce the 50k row) |
 | The durable backend survives crashes, torn writes and concurrent writers | crash-recovery, rollback, concurrency-stress and fuzz test batteries |
 | A symmetric distance cannot represent an asymmetric relation | proved, for *metric-ranked* retrieval (see scope limits below) |
 
@@ -53,7 +53,9 @@ says so in its own words rather than leaving a gap a reader will fill in generou
 
 ## Open experiments, in value order
 
-1. **Dense-retrieval baseline.** The largest hole. Everything comparative rests on it.
+1. **Dense-retrieval baseline, keyed run.** Implemented (`--dense`) and unit-tested with
+   an injected encoder; never run against real weights. Still the largest hole —
+   everything comparative rests on it, and shipping the code closed none of it.
 2. **LLM linker, keyed run.** Implemented and unit-tested, never measured. ~70% link
    accuracy is the threshold that would flip end-to-end parity into a win.
 3. **LLM extractor, quantified.** How much of the 0.444 recall ceiling it recovers.
@@ -69,7 +71,10 @@ cookix eval --dataset 2wiki --path dev.json --k 10              # oracle-linked
 cookix eval --dataset 2wiki --path dev.json --no-oracle --linker surface
 cookix eval --extraction                                        # extraction ceiling
 cookix eval --sheaf-probe --path dev.json --dim 32              # the negative result
-cookix eval --perf ; cookix eval --scale ; cookix loadtest      # performance
+cookix eval --dataset 2wiki --path dev.json --dense              # vs a bi-encoder
+cookix eval --perf                                              # per-mode latency
+cookix eval --scale --sizes 1000,10000,50000                    # scaling table
+cookix loadtest                                                 # server under load
 ```
 
 `dev.json` is the 2WikiMultiHopQA dev split in its original schema, not vendored here
