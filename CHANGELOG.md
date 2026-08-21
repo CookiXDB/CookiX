@@ -21,7 +21,12 @@ All notable changes to CookiX are documented here. The format follows
   measured"* by climbing to 10⁶, checkpointing every rung so a walltime kill
   keeps completed results, and recording process max RSS alongside the
   `tracemalloc` peak. Doubles as Linux-aarch64 platform validation, which the CI
-  matrix (x86 Linux, Windows, macOS-ARM) does not cover.
+  matrix (x86 Linux, Windows, macOS-ARM) does not cover. The job also
+  regenerates the sheaf-probe result (`DATASET=/path/to/dev.json`), running it
+  under two `PYTHONHASHSEED` values and diffing — identical output is the
+  evidence that the token-seed fix holds on real data and this platform's BLAS,
+  and the check was mutation-tested by restoring the old `hash()` call. Skips
+  cleanly with instructions when the dataset is absent.
 
 ### Fixed
 - **The sheaf probe's numbers no longer depend on which process computed them.**

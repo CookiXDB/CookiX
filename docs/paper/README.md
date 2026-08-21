@@ -45,7 +45,9 @@ cookix eval --dataset 2wiki --path dev.json --k 10              # oracle-linked
 cookix eval --dataset 2wiki --path dev.json --no-oracle --linker surface
 cookix eval --extraction                                        # extraction ceiling
 cookix eval --sheaf-probe --path dev.json --dim 32              # the negative result
-cookix eval --perf ; cookix eval --scale ; cookix loadtest      # performance
+cookix eval --perf                                              # per-mode latency
+cookix eval --scale --sizes 1000,10000,50000                    # scaling table
+cookix loadtest                                                 # server under load
 ```
 
 `dev.json` is the 2WikiMultiHopQA dev split in its original schema. It is not vendored

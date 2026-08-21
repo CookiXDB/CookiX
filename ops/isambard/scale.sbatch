@@ -5,7 +5,7 @@
 #SBATCH --ntasks=1
 #SBATCH --gpus=1
 #SBATCH --cpus-per-task=8
-#SBATCH --time=01:30:00
+#SBATCH --time=02:00:00
 #SBATCH --output=cookix-scale-%j.out
 #SBATCH --error=cookix-scale-%j.out
 #
@@ -28,16 +28,38 @@
 #
 # Override the ladder without editing this file:
 #   SIZES=1000,10000,50000 sbatch ops/isambard/scale.sbatch
+#
+# The job also regenerates the sheaf-probe result, which every previously
+# reported --sheaf-probe number predates: those numbers were computed while the
+# per-token projection came from hash() on a str, so they depended on the
+# process that produced them. That needs the 2WikiMultiHopQA dev split, which is
+# not vendored (~56 MB). Put it somewhere durable and point DATASET at it:
+#
+#   DATASET=$PROJECTDIR/datasets/2wiki/dev.json sbatch ops/isambard/scale.sbatch
+#
+# Without it the probe stage is skipped and the scale ladder still runs.
 
 set -euo pipefail
 
 # `module` is a login-shell function and is undefined in a batch script.
 source /opt/cray/pe/lmod/lmod/init/bash
 
+# Fail fast and legibly: `set -u` would otherwise abort with a bare "unbound
+# variable" before any work starts. $SCRATCH is set on Isambard login/compute
+# nodes; if this job is run somewhere else, say so plainly.
+if [[ -z "${SCRATCH:-}" ]]; then
+    echo "error: \$SCRATCH is not set — this script expects an Isambard-style" >&2
+    echo "  environment. Set SCRATCH=/path/to/scratch and re-run." >&2
+    exit 1
+fi
+
 REPO="${REPO:-$HOME/CookiX}"
 SIZES="${SIZES:-1000,10000,50000,200000,1000000}"
 VENV="${VENV:-$SCRATCH/venvs/cookix}"
 RESULTS="${RESULTS:-$SCRATCH/cookix-runs/scale-${SLURM_JOB_ID:-manual}}"
+# The 2Wiki dev split for the sheaf probe. Not vendored; see the header.
+DATASET="${DATASET:-${PROJECTDIR:-$SCRATCH}/datasets/2wiki/dev.json}"
+PROBE_DIM="${PROBE_DIM:-32}"   # the dim docs/paper/README.md cites
 
 # Keep every cache off $HOME. Home is 100 GiB with a ~10M inode cap, and a full
 # home breaks SSH login outright — pip's cache alone can exhaust the inodes.
@@ -98,5 +120,48 @@ python "$REPO/ops/isambard/scale_run.py" \
     --max-hops 4 \
     --out-dir "$RESULTS"
 
+echo "--- sheaf probe (regenerating the number the hash() bug invalidated) ---"
+if [[ ! -f "$DATASET" ]]; then
+    echo "SKIPPED: no dataset at $DATASET"
+    echo "  The probe needs the 2WikiMultiHopQA dev split (~56 MB, not vendored)."
+    echo "  Re-run with: DATASET=/path/to/dev.json sbatch $0"
+    echo "  The fixture in tests/ cannot stand in — at 4 training edges it reports"
+    echo "  degenerate=True / UNRELIABLE, which is not a result."
+else
+    echo "dataset: $DATASET ($(du -h "$DATASET" | cut -f1))"
+
+    # Run it twice under deliberately different hash seeds. Identical output is
+    # the evidence that the BLAKE2b token seed actually fixed cross-process
+    # reproducibility — on real data and on this platform's BLAS, neither of
+    # which the unit tests cover. Before the fix these two would disagree.
+    for hs in 0 424242; do
+        PYTHONHASHSEED="$hs" python -m cookix eval --sheaf-probe \
+            --path "$DATASET" --dim "$PROBE_DIM" --seed 0 \
+            > "$RESULTS/sheaf-probe.hashseed-$hs.md"
+    done
+
+    if diff -q "$RESULTS/sheaf-probe.hashseed-0.md" \
+               "$RESULTS/sheaf-probe.hashseed-424242.md" >/dev/null; then
+        echo "REPRODUCIBLE: identical under PYTHONHASHSEED 0 and 424242"
+        cp "$RESULTS/sheaf-probe.hashseed-0.md" "$RESULTS/sheaf-probe.md"
+    else
+        echo "WARNING: output still depends on PYTHONHASHSEED — a source of"
+        echo "  nondeterminism remains beyond the token seed. Both files kept;"
+        echo "  treat the numbers as provisional until this is understood."
+        diff "$RESULTS/sheaf-probe.hashseed-0.md" \
+             "$RESULTS/sheaf-probe.hashseed-424242.md" | head -40 || true
+    fi
+
+    # A second seed: the verdict is the claim, so it should not hinge on one RNG
+    # draw. This is a different question from the reproducibility check above.
+    python -m cookix eval --sheaf-probe --path "$DATASET" \
+        --dim "$PROBE_DIM" --seed 1 > "$RESULTS/sheaf-probe.seed-1.md"
+    echo "second seed written to sheaf-probe.seed-1.md (compare verdicts by hand)"
+fi
+
 echo "--- results ---"
 cat "$RESULTS/scale.md"
+if [[ -f "$RESULTS/sheaf-probe.md" ]]; then
+    echo
+    cat "$RESULTS/sheaf-probe.md"
+fi
