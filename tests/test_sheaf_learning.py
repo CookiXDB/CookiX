@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+from dataclasses import fields
+
 import numpy as np
+import pytest
 
 from cookix import sheaf
 from cookix.eval.sheaf_study import run_sheaf_ablation, to_markdown_sheaf
@@ -55,9 +58,35 @@ def test_learned_beats_placeholder_on_ablation():
 
 
 def test_ablation_is_deterministic():
+    """The same seed must give the same ablation — to within float reproducibility.
+
+    Structural fields are compared exactly: the corpus, the train/test split and
+    the path set come from a seeded ``np.random.Generator`` and are genuinely
+    bit-reproducible. The residuals are not, because they run through
+    ``orthogonal_procrustes`` -> SVD -> LAPACK, and BLAS reduction order is not
+    guaranteed stable run to run — Apple Accelerate reorders freely and ignores
+    ``OMP_NUM_THREADS``, which made the old exact ``==`` flake at the last bit
+    (0.7829329376568752 vs ...753, a relative difference of ~1e-16).
+
+    ``rel=1e-9`` is ~7 orders looser than that observed ULP noise and ~7 orders
+    tighter than any genuine determinism break, which does not perturb a last
+    bit — it returns a wholly different number (an unseeded RNG or a leaked
+    global would move these residuals in the first decimal place).
+
+    Comparing every field via ``dataclasses.fields`` rather than a hardcoded
+    list means a field added to :class:`SheafAblation` later is covered here
+    automatically instead of silently escaping the check.
+    """
     a = run_sheaf_ablation(seed=3)
     b = run_sheaf_ablation(seed=3)
-    assert a == b
+
+    assert [f.name for f in fields(a)] == [f.name for f in fields(b)]
+    for f in fields(a):
+        actual, expected = getattr(a, f.name), getattr(b, f.name)
+        if isinstance(actual, float):
+            assert actual == pytest.approx(expected, rel=1e-9), f.name
+        else:
+            assert actual == expected, f.name
 
 
 def test_set_learned_maps_overrides_placeholder():

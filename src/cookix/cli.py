@@ -14,6 +14,22 @@ import argparse
 from . import __version__, sheaf, topology
 
 
+def _size_list(raw: str) -> tuple[int, ...]:
+    """Parse ``--sizes 1000,10000,50000`` into a tuple of object counts."""
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    if not parts:
+        raise argparse.ArgumentTypeError("--sizes needs at least one object count")
+    try:
+        sizes = tuple(int(p) for p in parts)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"--sizes must be comma-separated integers (got {raw!r})"
+        ) from exc
+    if any(n < 1 for n in sizes):
+        raise argparse.ArgumentTypeError("--sizes object counts must be >= 1")
+    return sizes
+
+
 def _cmd_info(_: argparse.Namespace) -> int:
     topo = "available" if topology.AVAILABLE else 'not installed (pip install "cookix[topology]")'
     print(f"CookiX {__version__} - topological-relational memory database")
@@ -104,9 +120,10 @@ def _cmd_eval(args: argparse.Namespace) -> int:
         return 0
 
     if args.scale:
-        from .eval import run_scale_benchmark, to_markdown_scale
+        from .eval import DEFAULT_SCALE_SIZES, run_scale_benchmark, to_markdown_scale
 
-        print(to_markdown_scale(run_scale_benchmark(seed=args.seed)))
+        sizes = args.sizes or DEFAULT_SCALE_SIZES
+        print(to_markdown_scale(run_scale_benchmark(seed=args.seed, sizes=sizes)))
         return 0
 
     if args.sheaf:
@@ -195,6 +212,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="time the query engine per ablation mode instead of scoring")
     ev.add_argument("--scale", action="store_true",
                     help="benchmark build/latency/memory as the graph grows")
+    ev.add_argument("--sizes", type=_size_list, default=None, metavar="N[,N…]",
+                    help="with --scale: object counts to measure, comma-separated "
+                         "(default: 1000,5000,20000)")
     ev.add_argument("--dataset", choices=["2wiki"],
                     help="evaluate on an external multi-hop QA dataset vs BM25")
     ev.add_argument("--path", help="path to the dataset JSON (with --dataset)")

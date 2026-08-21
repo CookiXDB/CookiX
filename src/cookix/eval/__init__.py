@@ -56,6 +56,7 @@ from .linking import (
 )
 from .load import LoadReport, run_load_test, to_markdown_load
 from .perf import (
+    DEFAULT_SCALE_SIZES,
     PerfReport,
     PerfRow,
     ScaleReport,
@@ -112,6 +113,7 @@ __all__ = [
     "to_markdown_perf",
     "ScaleReport",
     "ScaleRow",
+    "DEFAULT_SCALE_SIZES",
     "run_scale_benchmark",
     "to_markdown_scale",
     "LoadReport",

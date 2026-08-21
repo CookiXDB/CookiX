@@ -6,6 +6,34 @@ All notable changes to CookiX are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- **`cookix eval --scale --sizes N[,N…]`** — the scale ladder is now
+  parameterisable from the CLI. Previously the sizes were hardcoded to
+  `(1_000, 5_000, 20_000)`, so the shipped command *could not reproduce the
+  scaling table in the README*, which reports 1k/10k/50k — a violation of the
+  rule in `docs/paper/CLAIMS.md` that no published number may lack a command
+  that produces it. The README now cites
+  `cookix eval --scale --sizes 1000,10000,50000`. The default ladder is
+  unchanged (`DEFAULT_SCALE_SIZES`), so bare `--scale` behaves as before.
+- **Isambard-AI batch harness** (`ops/isambard/`) — `sbatch` job + ladder driver
+  for running the scale benchmark on GH200 nodes (aarch64, ~115 GiB per quarter
+  node). Targets the `CLAIMS.md` limitation *"Handles 10⁵ objects — 5×10⁴
+  measured"* by climbing to 10⁶, checkpointing every rung so a walltime kill
+  keeps completed results, and recording process max RSS alongside the
+  `tracemalloc` peak. Doubles as Linux-aarch64 platform validation, which the CI
+  matrix (x86 Linux, Windows, macOS-ARM) does not cover.
+
+### Fixed
+- **`test_ablation_is_deterministic` no longer flakes on ULP noise.** It compared
+  `SheafAblation` dataclasses with exact `==`, but the residuals run through
+  `orthogonal_procrustes` -> SVD -> LAPACK, whose reduction order is not stable
+  run to run (Apple Accelerate reorders freely and ignores `OMP_NUM_THREADS`).
+  It failed roughly two runs in three on macOS/arm64 at the last bit
+  (`0.7829329376568752` vs `...753`). Structural fields are still compared
+  exactly; only floats get `rel=1e-9` — ~7 orders looser than the observed noise
+  and ~7 tighter than a real break. Verified by mutation: unseeding the RNG
+  still fails the test (1.390 vs 1.432).
+
 ## [1.1.10] - 2026-05-29
 
 ### Added

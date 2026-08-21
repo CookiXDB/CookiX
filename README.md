@@ -555,7 +555,8 @@ is fixed) with **early-exit** when a specific target is requested.
 
 The micro-benchmark above is on 240 objects. How does it hold as the graph grows?
 A structural stress workload — a random typed graph, out-degree 4, anchor-only
-4-hop traversals — measured with `cookix eval --scale`:
+4-hop traversals — measured with
+`cookix eval --scale --sizes 1000,10000,50000`:
 
 | objects | ingest | peak mem | median query | p95 | throughput |
 |---|---|---|---|---|---|
