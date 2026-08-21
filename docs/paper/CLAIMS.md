@@ -16,6 +16,8 @@ says so in its own words rather than leaving a gap a reader will fill in generou
 | Claim | Evidence |
 |---|---|
 | Typed traversal beats strong lexical retrieval on multi-hop questions **under oracle entity linking** | 2Wiki, hits@10 0.580 vs BM25 0.386, `path_match` 0.579 — `cookix eval --dataset 2wiki` |
+| Typed traversal also beats a **dense bi-encoder** under oracle entity linking | 2Wiki (500-example subset, 453 evaluable): hits@10 **0.578** vs dense **0.400** vs BM25 0.413 — `cookix eval --dataset 2wiki --path dev.json --k 10 --limit 500 --dense`. Measured on Isambard, job 6088682. Read with the ranking-asymmetry caveat in scope limits. |
+| A dense retriever does **not** beat BM25 on this task | 0.400 vs 0.413, same run. TF-IDF/BM25 standing in for the dense family was a fair approximation after all — but that is now measured rather than assumed. |
 | Retrieval returns the justifying path; passage retrieval structurally cannot | `path_acc` 1.000 vs 0.000 (synthetic); `path_match` 0.579 vs n/a (2Wiki) |
 | Relation *typing* is reliable; free-text *coverage* is not | extraction relation accuracy 1.000, recall 0.444 — `cookix eval --extraction` |
 | Query latency is near-flat in graph size | 1.5 → 2.2 ms across 1k → 50k objects — `cookix eval --scale --sizes 1000,10000,50000` (bare `--scale` stops at 20k and cannot produce the 50k row) |
@@ -26,8 +28,9 @@ says so in its own words rather than leaving a gap a reader will fill in generou
 
 | Tempting claim | Why not |
 |---|---|
-| "Beats vector databases" | **The dense baseline now exists but has not been run.** `cookix eval --dataset 2wiki --dense` scores a bi-encoder over the same documents as BM25; the code is unit-tested with an injected encoder, but no keyed run has happened (it needs the dataset and the model weights). Until that number is produced and reported, this stays unmeasured — the baseline existing is not the same as the comparison being made. |
-| "Beats BM25 end-to-end" | It does not. 0.378 vs 0.386 — parity, and only with the better linker. Say parity. |
+| "Beats vector databases" | Too broad for what was measured. One encoder (all-MiniLM-L6-v2), one dataset, 500 examples, **under oracle linking**, and with the ranking asymmetry below. The defensible sentence is the row above: typed traversal beat a dense bi-encoder in that setting. It says nothing about a tuned dense retriever, a reranker, or a vector *database* as a system. |
+| "Beats BM25 end-to-end" | It does not, and the position is now **worse than parity**. On the 500-example 2Wiki subset with the surface linker at 57.2% link accuracy: CookiX **0.366** vs BM25 **0.413** vs dense **0.400** — a loss to both. The earlier 0.378 vs 0.386 (2,000 examples) was parity; do not quote parity as the general result without saying which run produced it. |
+| "Validated end-to-end on MuSiQue" | The MuSiQue numbers (0.998 oracle, 0.614 end-to-end) are **not usable** and must not be cited. MuSiQue has no relation labels, so its chains are reconstructed as `anchor -> answer_1 -> ... -> answer_n`, which makes the gold answer reachable *by construction*: the metric largely confirms the loader works. Its baselines are degenerate for the same reason (BM25 0.054, on a corpus where most entities appear once). |
 | "Strictly dominates vector retrieval for relational queries" | The advantage is conditional: `Prec ≲ ℓ · pʰ`. At measured p=0.444, ℓ=0.595 the condition **fails** (two-hop ≈ 0.117). State the condition or state nothing. |
 | "The topological layer improves retrieval" | It has never changed a metric outside noise on any benchmark. |
 | "Learned sheaf maps improve retrieval" | Negative result: 9/9 configurations below the noise floor against an identity control. See `--sheaf-probe`. |
@@ -48,27 +51,35 @@ says so in its own words rather than leaving a gap a reader will fill in generou
 - **A returned path is a claim, not a proof.** Traversal from a wrong anchor fails
   confidently and emits a clean typed path. The interpretability benefit inverts into a
   liability when the graph or anchor is wrong.
+- **The oracle comparison is not like-for-like, and the asymmetry is large.** Measured on
+  the 500-example subsets: median nodes reachable within 4 hops is **2**, and **100%** of
+  anchors reach fewer than 10 (2Wiki 4,203 nodes, MuSiQue 6,672). So `hits@10` never ranks
+  ten candidates for CookiX — it asks whether traversal reached the answer at all — while
+  BM25 and the dense encoder rank thousands of documents. CookiX is also handed a graph
+  built from the gold evidence. State this wherever 0.578/0.580 appears; it does not
+  invalidate the number, it bounds what the number means.
 - **Multiplicative fragility is structural.** Traversal accuracy is multiplicative in
   extraction and linking accuracy; lexical and dense retrieval degrade gracefully. This
   is a property of the architecture, not a bug awaiting a fix.
 
 ## Open experiments, in value order
 
-1. **Dense-retrieval baseline, keyed run.** Implemented (`--dense`) and unit-tested with
-   an injected encoder; never run against real weights. Still the largest hole —
-   everything comparative rests on it, and shipping the code closed none of it.
+1. **~~Dense-retrieval baseline, keyed run.~~ Done** (job 6088682): 0.578 vs 0.400 oracle,
+   0.366 vs 0.400 end-to-end, on 500 2Wiki examples with all-MiniLM-L6-v2 on CPU. What is
+   still open: a **stronger encoder** (MiniLM is the small end), the **full 12,576-example**
+   run rather than a subset, and a **reranker**, any of which could move the dense column.
 2. **LLM linker, keyed run.** Implemented and unit-tested, never measured. ~70% link
    accuracy is the threshold that would flip end-to-end parity into a win.
 3. **LLM extractor, quantified.** How much of the 0.444 recall ceiling it recovers.
 4. **Neural stalks for the sheaf probe.** The one substantive untried variable in the
    negative result; the harness takes them as a drop-in.
-5. **HotpotQA and MuSiQue, keyed runs.** Loaders shipped (`--dataset
-   {hotpotqa,musique}`), never run on the real splits. Note what they can and cannot
-   settle: neither dataset labels relations, so their chains are rebuilt from passage
-   supervision with a placeholder edge type. They can test whether traversal *reaches*
-   the answer (hits@k, MRR) but not whether **typed** traversal does — `path_match` is
-   suppressed for them, because with one relation on every edge it would score a
-   meaningless 1.000. 2Wiki remains the only dataset that can support the typed claim.
+5. **A dataset that can actually test the typed claim beyond 2Wiki.** MuSiQue and HotpotQA
+   cannot: no relation labels, so reconstructed chains make reachability trivial (see
+   above). This needs a relation-labelled multi-hop set, or extraction-based chains scored
+   against gold — not another passage-supervision dataset.
+6. **HotpotQA, keyed run.** Loader shipped, never run: `curtis.ml.cmu.edu` was unreachable
+   on both ports from two networks, so the split could not be fetched.
+7. **~~MuSiQue, keyed run.~~** Run, and the result is unusable — see above.
 
 ## Reproducing every number in the paper
 
@@ -78,7 +89,8 @@ cookix eval --dataset 2wiki --path dev.json --k 10              # oracle-linked
 cookix eval --dataset 2wiki --path dev.json --no-oracle --linker surface
 cookix eval --extraction                                        # extraction ceiling
 cookix eval --sheaf-probe --path dev.json --dim 32              # the negative result
-cookix eval --dataset 2wiki --path dev.json --dense              # vs a bi-encoder
+cookix eval --dataset 2wiki --path dev.json --k 10 --limit 500 --dense
+cookix eval --dataset 2wiki --path dev.json --k 10 --limit 500 --no-oracle --dense
 cookix eval --perf                                              # per-mode latency
 cookix eval --scale --sizes 1000,10000,50000                    # scaling table
 cookix loadtest                                                 # server under load

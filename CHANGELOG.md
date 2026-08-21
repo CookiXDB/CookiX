@@ -6,6 +6,31 @@ All notable changes to CookiX are documented here. The format follows
 
 ## [Unreleased]
 
+### Measured (Isambard, job 6088682 — GH200 node, aarch64)
+- **The dense-retriever comparison, finally run.** 2Wiki, 500 examples (453 evaluable),
+  k=10, all-MiniLM-L6-v2. Oracle-linked: CookiX **0.578** vs dense **0.400** vs BM25
+  0.413. The dense retriever does *not* beat BM25 (0.400 vs 0.413), so TF-IDF/BM25
+  standing in for the dense family was a fair approximation — now measured rather
+  than assumed.
+- **End-to-end is a loss, not parity.** With the surface linker at 57.2% link accuracy:
+  CookiX **0.366** vs BM25 0.413 vs dense 0.400 — below both. The previously reported
+  0.378 vs 0.386 (2,000 examples) was parity; `docs/paper/CLAIMS.md` now says which run
+  produced which figure.
+- **The sheaf probe's negative result holds after the reproducibility fix**, on the real
+  12,576-example dev set: learned 0.541 vs identity 0.524, gap 0.017 against a 0.023
+  noise floor — NEGATIVE. Byte-identical under `PYTHONHASHSEED` 0 and 424242, which is
+  the BLAKE2b token seed verified on real data.
+- **The oracle comparison is not like-for-like.** Median nodes reachable within 4 hops is
+  **2**, and 100% of anchors reach fewer than 10. `hits@10` therefore never ranks ten
+  candidates for CookiX while the baselines rank thousands of documents. Recorded as a
+  scope limit; it bounds what 0.578 means without invalidating it.
+- **MuSiQue results are unusable and must not be cited** (0.998 oracle). Reconstructed
+  chains make the gold answer reachable by construction, so the metric largely confirms
+  the loader works.
+- **aarch64 Linux validated under Slurm**: 140 passed, 13 skipped on a GH200 compute node.
+- The dense stage ran on **CPU** — `sentence-transformers` installs on aarch64 but torch
+  reported no CUDA, so `sm_90` went unused. Affects speed only, not the numbers.
+
 ### Added
 - **`cookix eval --scale --sizes N[,N…]`** — the scale ladder is now
   parameterisable from the CLI. Previously the sizes were hardcoded to
