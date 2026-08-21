@@ -82,7 +82,15 @@ EVAL_LIMIT="${EVAL_LIMIT:-}"    # cap examples while shaking the job down
 # home breaks SSH login outright — pip's cache alone can exhaust the inodes.
 export PIP_CACHE_DIR="$SCRATCH/.cache/pip"
 export XDG_CACHE_HOME="$SCRATCH/.cache"
+# $LOCALDIR is a per-job tmpfs, but on compute nodes it can resolve under
+# /run/user/$UID, which pytest's tmp_path cannot rely on: the numbered basetemp
+# vanishes mid-run and every tmp_path test dies with FileNotFoundError. Verify
+# the chosen TMPDIR is actually writable and fall back to scratch if not.
 export TMPDIR="${LOCALDIR:-$SCRATCH/tmp}"
+if ! mkdir -p "$TMPDIR" 2>/dev/null || ! [ -w "$TMPDIR" ]; then
+    echo "note: TMPDIR=$TMPDIR unusable; falling back to scratch"
+    export TMPDIR="$SCRATCH/tmp"
+fi
 mkdir -p "$PIP_CACHE_DIR" "$XDG_CACHE_HOME" "$TMPDIR" "$RESULTS"
 
 # The benchmark is single-threaded; stop numpy opening 288 BLAS threads on a
@@ -119,7 +127,9 @@ echo "--- pytest (aarch64 platform validation) ---"
 # Strict gate: any failure withholds the benchmark. Linux-ARM is not in the CI
 # matrix (x86 Linux, Windows, macOS-ARM), so this is also the platform
 # validation run — no timing is worth publishing off a red build.
-cd "$REPO" && python -m pytest -q || {
+PYTEST_TMP="$RESULTS/pytest-tmp"
+mkdir -p "$PYTEST_TMP"
+cd "$REPO" && python -m pytest -q --basetemp="$PYTEST_TMP" || {
     echo "FAIL: suite is red on aarch64 — benchmark numbers withheld"
     exit 1
 }
