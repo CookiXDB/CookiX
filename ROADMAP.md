@@ -341,18 +341,40 @@ the Docker workflow builds + runs + scans the image green. The exit gate is met.
   (above), and concurrent read/write SLOs under the Phase 13 harness ◐ (the soak
   harness now ships crash injection; the mixed read/write SLO run is outstanding).
 
-## Phase 15 — Rust hot-path core *(the deferred 1.0 item)* — ⛔ BLOCKED HERE
+## Phase 15 — Rust hot-path core *(the deferred 1.0 item)* — ✅ BUILT, ❌ PREMISE REFUTED
 
-- PyO3 crate for the geodesic traversal + composite-rank inner loop, behind a
-  feature flag, with a Python-parity test battery and `cibuildwheel` wheels.
-- **Genuinely blocked in this environment:** there is no Rust toolchain (`cargo`)
-  to compile or parity-test the extension, and committing unbuildable Rust that
-  claims to be "the core" would violate the honesty bar this project holds. The
-  Phase 7 settle-once/early-exit Dijkstra is the interim pure-Python win, and the
-  Phase 12 CI is already structured to build the extension via `cibuildwheel`
-  once the crate is written on a machine with `cargo`.
-- **Exit gate:** Rust and Python produce identical rankings; a documented
-  end-to-end speedup; wheels build for Linux/macOS/Windows.
+- **Built.** `rust/` is a PyO3 crate (abi3-py310, so one wheel covers 3.10+)
+  implementing the geodesic traversal, with `cookix.rustcore` as the bridge. It
+  compiles and is used automatically when present; `COOKIX_RUST=0` disables it.
+- **Parity: met.** 32 tests over randomised graphs assert *identical* rankings —
+  order, scores, and every path's relation and node sequence — across seeds,
+  targets, typed chains and hop limits. One subtlety earned its own comment: the
+  Python heap holds `(cost, node_id, …)` and so breaks ties by comparing id
+  *strings*, while Rust compares integer indices. Those agree only if indices are
+  assigned in lexicographic id order. The first version did not, and the battery
+  caught it as reordered equal-cost results.
+- **Speedup: refuted, and the premise with it.** Measured on a 30k-node graph
+  (~1,517 nodes settled per query): the **Rust traversal is 4.1% of the call**;
+  **95.9% is Python-side result marshalling** — rebuilding `ReasoningStep` chains
+  and allocating `QueryResult` objects. By Amdahl's law that caps any possible
+  gain at ~1.04x, and measurement agrees: **1.16x / 0.89x / 1.06x** at 3k/10k/30k
+  nodes, i.e. noise.
+- **Two wrong turns worth recording**, because both looked reasonable:
+  1. Resolving the neighbourhood per call made it **11-17x slower** than Python —
+     a large Python pass added in front of the loop it was meant to accelerate.
+  2. Passing the adjacency as an argument made it **1.5x slower**, because PyO3
+     re-converts the whole `Vec<Vec<…>>` on *every* call, so per-query cost scaled
+     with the graph while the traversal only touches the frontier. Fixed by
+     keeping the graph resident in Rust as a `#[pyclass]`.
+- **What this means for the roadmap.** The geodesic inner loop is *not* the hot
+  path — Phase 7's settle-once/early-exit Dijkstra already made it cheap. The hot
+  path is materialising results. A Rust core is only worth finishing if it also
+  returns results in a form that avoids per-object Python allocation (arrays, or
+  lazy construction). Until then the crate is a correct, tested, and pointless
+  optimisation, and the honest label is "premise refuted", not "done".
+- **Exit gate:** identical rankings ✅ · documented end-to-end speedup ❌ (measured
+  at ~1.0x, with the reason quantified) · wheels for Linux/macOS/Windows ⏳ (the
+  crate builds and abi3 is configured; `cibuildwheel` is unrun).
 
 ## Phase 16 — Public-facing & multi-tenant hardening — ◐ ALL BUT EXTERNAL REVIEW
 

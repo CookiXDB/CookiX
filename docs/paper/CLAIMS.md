@@ -44,7 +44,7 @@ says so in its own words rather than leaving a gap a reader will fill in generou
 | "Handles 10⁷ objects" | 10⁶ measured (was 5×10⁴). At the observed 3.1 KB/object traced and ~8.4 KB/object resident, 10⁷ would need ~84 GB resident — inside one node's 460 GB, but unmeasured, and ingest would be ~11 minutes. |
 | "Memory is ~3 KB/object" | That is the `tracemalloc` figure, which counts Python allocations only. Resident is ~8.4 KB/object — 2.7× higher at 10⁶. Quote resident for capacity planning. |
 | "Validated on three multi-hop datasets" | Loaders exist for three; only 2Wiki has been run. And HotpotQA/MuSiQue cannot test the *typed* traversal claim at all — they carry no relation labels, so their chains are untyped reconstructions. Three datasets for hits@k, one for `path_match`. |
-| "Rust core, Python bindings" | No Rust exists. Pure Python over NetworkX. A Rust hot-path core is unstarted. |
+| "Rust core makes CookiX faster" | The crate exists, is parity-tested (32 tests, identical rankings) and is **~1.0x** — 1.16x/0.89x/1.06x at 3k/10k/30k nodes. Profiled: the Rust traversal is **4.1%** of a query, 95.9% is Python result marshalling, so Amdahl caps the gain at ~1.04x. The geodesic loop is not the hot path. |
 | "HNSW over persistence diagrams" | It is cosine LSH. |
 | "Uses a small local LLM for extraction" | Rule-based keyword extractor, or an API-backed extractor. No local model. |
 | "Every finite-diagram query has a well-defined answer" (category theory) | The supporting claim — that the knowledge category has all finite limits and colimits when the graph is finite and connected — is false. A free category on a finite graph generally has neither. Dropped; it carried no operational content. |

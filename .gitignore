@@ -53,3 +53,6 @@ Thumbs.db
 *.fls
 *.fdb_latexmk
 *.synctex.gz
+
+# Rust build artifacts
+rust/target/

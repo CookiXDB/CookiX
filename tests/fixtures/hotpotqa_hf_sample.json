@@ -1,0 +1,29 @@
+[
+  {
+    "id": "hf_bridge_1",
+    "question": "Who is the father of the director of the film Kiss and Tell?",
+    "answer": "Richard Wallace Sr.",
+    "type": "bridge",
+    "level": "hard",
+    "supporting_facts": {
+      "title": ["Kiss and Tell (1945 film)", "Kiss and Tell (1945 film)", "Richard Wallace"],
+      "sent_id": [0, 2, 0]
+    },
+    "context": {
+      "title": ["Kiss and Tell (1945 film)", "Richard Wallace", "Shirley Temple"],
+      "sentences": [
+        ["Kiss and Tell is a 1945 American comedy film.", "It stars Shirley Temple.", "The film was directed by Richard Wallace."],
+        ["Richard Wallace was an American film director.", "His father was Richard Wallace Sr."],
+        ["Shirley Temple was an American actress."]
+      ]
+    }
+  },
+  {
+    "id": "hf_no_facts",
+    "question": "No supporting facts?",
+    "answer": "unknown",
+    "type": "bridge",
+    "supporting_facts": {"title": [], "sent_id": []},
+    "context": {"title": ["Orphan"], "sentences": [["Nothing."]]}
+  }
+]

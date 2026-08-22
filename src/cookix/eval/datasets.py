@@ -233,11 +233,7 @@ def load_hotpotqa(path: str, limit: int | None = None) -> RelationalDataset:
         raw = json.load(fh)
     examples: list[RelExample] = []
     for row in raw:
-        titles: list[str] = []
-        for fact in row.get("supporting_facts") or []:
-            title = fact[0] if isinstance(fact, (list, tuple)) else fact
-            if title not in titles:  # dedupe: one title, several sentences
-                titles.append(title)
+        titles = _hotpot_titles(row.get("supporting_facts"))
         answer = row.get("answer")
         if not titles or not answer:
             continue
@@ -254,9 +250,7 @@ def load_hotpotqa(path: str, limit: int | None = None) -> RelationalDataset:
                 answer=answer,
                 qtype=row.get("type", "unknown"),
                 evidences=tuple(chain),
-                context=tuple(
-                    (title, " ".join(sents)) for title, sents in row.get("context", [])
-                ),
+                context=_hotpot_context(row.get("context")),
             )
         )
         if limit is not None and len(examples) >= limit:
@@ -264,6 +258,48 @@ def load_hotpotqa(path: str, limit: int | None = None) -> RelationalDataset:
     return RelationalDataset(
         name="hotpotqa", examples=examples, typed_relations=False,
     )
+
+
+def _hotpot_titles(facts: object) -> list[str]:
+    """Supporting-fact titles, in order, deduped, from either HotpotQA shape.
+
+    The original release is row-oriented — ``[[title, sent_id], ...]``. The
+    HuggingFace redistribution is column-oriented — ``{"title": [...],
+    "sent_id": [...]}``. Accepting both means the loader works from whichever
+    copy is reachable, which matters: the original host
+    (``curtis.ml.cmu.edu``) has been unreachable.
+    """
+    titles: list[str] = []
+    if isinstance(facts, dict):
+        candidates = facts.get("title") or []
+    elif isinstance(facts, (list, tuple)):
+        candidates = [f[0] if isinstance(f, (list, tuple)) else f for f in facts]
+    else:
+        return titles
+    for title in candidates:
+        if isinstance(title, str) and title not in titles:
+            titles.append(title)   # one title, several sentences -> one node
+    return titles
+
+
+def _hotpot_context(context: object) -> tuple[tuple[str, str], ...]:
+    """Per-title paragraph text, from either HotpotQA shape."""
+    if isinstance(context, dict):
+        titles = context.get("title") or []
+        sentence_lists = context.get("sentences") or []
+        return tuple(
+            (t, " ".join(sents))
+            for t, sents in zip(titles, sentence_lists, strict=False)
+        )
+    if isinstance(context, (list, tuple)):
+        out: list[tuple[str, str]] = []
+        for entry in context:
+            if isinstance(entry, (list, tuple)) and len(entry) >= 2:
+                title, sents = entry[0], entry[1]
+                joined = " ".join(sents) if isinstance(sents, (list, tuple)) else str(sents)
+                out.append((title, joined))
+        return tuple(out)
+    return ()
 
 
 def load_musique(path: str, limit: int | None = None) -> RelationalDataset:
