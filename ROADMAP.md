@@ -362,10 +362,19 @@ the Docker workflow builds + runs + scans the image green. The exit gate is met.
   default binding:** `serve` refuses a non-loopback bind without auth unless
   `--insecure` / `COOKIX_ALLOW_INSECURE=1`. Both tested; the demo Docker image
   opts into insecure explicitly (documented) while the library stays strict.
-- **Remaining:** per-tenant **data isolation** (namespaces / DB-per-tenant
-  routing — a real design change), **distributed rate limiting** (shared store
-  like Redis — needs that infra), **OpenTelemetry** tracing, and TLS / reverse-
-  proxy reference configs. An external security review is also part of the gate.
+- **Done: per-tenant data isolation.** `COOKIX_API_KEYS="key:role:tenant"` maps
+  each key to a tenant, and `create_app(db, cfg, tenant_db=factory)` routes every
+  request to that tenant's own `Database`. Isolation is by **separate database**,
+  not by filtering a shared one — there is no query path that could leak across
+  tenants, because a request never holds a handle to another tenant's graph.
+  Tested by attack: asking for another tenant's object by exact id returns
+  nothing, and it does not appear in `/api/graph` either. Keys with no tenant keep
+  using the default database, so adding tenants to some keys does not relocate the
+  others, and a deployment without `tenant_db` behaves exactly as before.
+- **Remaining:** **distributed rate limiting** (shared store like Redis — needs
+  that infra), **OpenTelemetry** tracing, and TLS / reverse-proxy reference
+  configs. An external security review is also part of the gate — that one cannot
+  be self-served, by definition.
 - **Exit gate:** a documented multi-tenant deployment, an external security
   review with high/criticals resolved, and a pen-test checklist run.
 

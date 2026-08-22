@@ -12,6 +12,7 @@ Run with ``cookix serve`` (see :mod:`cookix.cli`).
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -105,7 +106,11 @@ def _serialize_result(r: QueryResult) -> dict[str, Any]:
     }
 
 
-def create_app(db: Database, config: ServerConfig | None = None) -> Any:
+def create_app(
+    db: Database,
+    config: ServerConfig | None = None,
+    tenant_db: Callable[[str], Database] | None = None,
+) -> Any:
     """Build a FastAPI app bound to ``db``.
 
     Imported lazily so the core library has no hard dependency on FastAPI;
@@ -114,6 +119,14 @@ def create_app(db: Database, config: ServerConfig | None = None) -> Any:
     ``config`` carries the operational policy (auth, rate limiting, resource
     limits, read-only, metrics). It defaults to :meth:`ServerConfig.from_env`, so
     all protections are off unless explicitly enabled — the demo UI just works.
+
+    ``tenant_db`` turns the server multi-tenant: given a tenant name (resolved
+    from the presented API key via ``COOKIX_API_KEYS="key:role:tenant"``) it
+    returns that tenant's :class:`~cookix.database.Database`. Isolation is by
+    *separate database*, not by filtering a shared one — there is no query path
+    that could leak across tenants, because a request never holds a handle to
+    another tenant's graph. Keys with no tenant configured keep using ``db``, so
+    adding tenants to some keys does not relocate the others.
     """
     try:
         from fastapi import Body, Depends, FastAPI, Header, HTTPException, Request
@@ -130,6 +143,35 @@ def create_app(db: Database, config: ServerConfig | None = None) -> Any:
     limiter = RateLimiter(cfg.rate_limit_rpm)
 
     app = FastAPI(title="CookiX", version=_version())
+
+    _tenant_cache: dict[str, Database] = {}
+
+    def _db_for(provided: str | None) -> Database:
+        """The database this key may see. Never another tenant's."""
+        if tenant_db is None:
+            return db
+        tenant = cfg.tenant_for(provided)
+        if tenant is None:
+            return db
+        existing = _tenant_cache.get(tenant)
+        if existing is None:
+            existing = tenant_db(tenant)
+            _tenant_cache[tenant] = existing
+        return existing
+
+    def tenant_db_dep(
+        authorization: str | None = Header(default=None),
+        x_api_key: str | None = Header(default=None),
+    ) -> Database:
+        """Resolve this request's database from its API key.
+
+        Header params rather than the raw ``Request`` for the same reason
+        :func:`require` uses them: under ``from __future__ import annotations`` the
+        endpoint annotations are strings, and FastAPI resolves them against module
+        globals — where the lazily-imported ``Request`` does not exist, so it would
+        be treated as a missing query parameter.
+        """
+        return _db_for(_provided_key(authorization, x_api_key))
 
     def _client(request: Request) -> str:
         key = extract_key(request.headers)
@@ -234,16 +276,17 @@ def create_app(db: Database, config: ServerConfig | None = None) -> Any:
         return PlainTextResponse(metrics.render_prometheus())
 
     @app.get("/api/graph", dependencies=read_auth)
-    def graph() -> dict[str, Any]:
-        return _serialize_graph(db)
+    def graph(rdb: Database = Depends(tenant_db_dep)) -> dict[str, Any]:
+        return _serialize_graph(rdb)
 
     @app.get("/api/sheaf", dependencies=read_auth)
-    def sheaf_geometry() -> dict[str, Any]:
+    def sheaf_geometry(rdb: Database = Depends(tenant_db_dep)) -> dict[str, Any]:
         """Stalks as 3D unit vectors + the edges connecting them."""
-        return _serialize_sheaf(db, dim=3)
+        return _serialize_sheaf(rdb, dim=3)
 
     @app.post("/api/sheaf/trace", dependencies=read_auth)
-    def sheaf_trace(payload: dict = Body(...)) -> dict[str, Any]:
+    def sheaf_trace(payload: dict = Body(...),
+                    rdb: Database = Depends(tenant_db_dep)) -> dict[str, Any]:
         """Carry an object's stalk along a reasoning path, step by step.
 
         Resolves a path from ``anchor`` to ``target`` (via graph traversal, or a
@@ -269,7 +312,7 @@ def create_app(db: Database, config: ServerConfig | None = None) -> Any:
             for r in chain:
                 path.append({"source": cur, "relation": r, "target": "?"})
         else:
-            results = db.query(anchor=anchor, target=target, mode="graph")
+            results = rdb.query(anchor=anchor, target=target, mode="graph")
             if not results:
                 return {"anchor": anchor, "target": target, "path": [], "steps": [],
                         "residual": None, "error": "no path found"}
@@ -281,13 +324,13 @@ def create_app(db: Database, config: ServerConfig | None = None) -> Any:
             chain = [s.relation for s in best.path]
             target = best.object_id
 
-        v = _sheaf_stalk(db, anchor, dim)
+        v = _sheaf_stalk(rdb, anchor, dim)
         steps = [{"relation": None, "label": anchor, "vector": v.tolist()}]
         for step, r in zip(path, chain, strict=True):
             v = sheaf.restriction_map(r, dim) @ v
             steps.append({"relation": r, "label": step.get("target", "?"), "vector": v.tolist()})
 
-        target_stalk = _sheaf_stalk(db, target, dim) if target else None
+        target_stalk = _sheaf_stalk(rdb, target, dim) if target else None
         residual = None
         if target_stalk is not None:
             denom = float(np.linalg.norm(target_stalk)) or 1.0
@@ -303,17 +346,19 @@ def create_app(db: Database, config: ServerConfig | None = None) -> Any:
         }
 
     @app.post("/api/insert", dependencies=write_auth)
-    def insert(payload: dict = Body(...)) -> dict[str, str]:
+    def insert(payload: dict = Body(...),
+               rdb: Database = Depends(tenant_db_dep)) -> dict[str, str]:
         if cfg.read_only:
             raise HTTPException(status_code=403, detail="server is read-only")
         document = payload.get("document", payload)
         if not isinstance(document, dict):
             raise HTTPException(status_code=422, detail="document must be an object")
-        obj_id = db.insert(document)
+        obj_id = rdb.insert(document)
         return {"id": obj_id}
 
     @app.post("/api/query", dependencies=read_auth)
-    def query(payload: dict = Body(...)) -> dict[str, Any]:
+    def query(payload: dict = Body(...),
+              rdb: Database = Depends(tenant_db_dep)) -> dict[str, Any]:
         # Clamp resource-bounding parameters so one request cannot ask the engine
         # to do unbounded work.
         try:
@@ -326,7 +371,7 @@ def create_app(db: Database, config: ServerConfig | None = None) -> Any:
                 max_hops = max(1, min(int(max_hops), cfg.max_hops_limit))
             except (TypeError, ValueError):
                 raise HTTPException(status_code=422, detail="max_hops must be an integer") from None
-        results = db.query(
+        results = rdb.query(
             payload.get("query"),
             anchor=payload.get("anchor"),
             relation=payload.get("relation"),

@@ -43,6 +43,7 @@ class ServerConfig:
 
     api_key: str | None = None       # shorthand: a single admin key
     api_keys: dict[str, str] = field(default_factory=dict)  # key -> role
+    api_key_tenants: dict[str, str] = field(default_factory=dict)  # key -> tenant
     rate_limit_rpm: int = 0          # requests/minute/client; 0 disables
     max_body_bytes: int = 1_000_000  # 1 MB request-body cap
     max_k: int = 100                 # upper bound on retrieval k
@@ -59,15 +60,28 @@ class ServerConfig:
             return int(raw) if raw and raw.isdigit() else default
 
         # COOKIX_API_KEYS = "key1:write,key2:read,key3:admin"
+        # or, for multi-tenant deployments, "key1:write:acme,key2:read:globex"
         keys: dict[str, str] = {}
+        tenants: dict[str, str] = {}
         for pair in (os.environ.get("COOKIX_API_KEYS") or "").split(","):
             pair = pair.strip()
-            if ":" in pair:
-                k, role = pair.rsplit(":", 1)
-                if role.strip() in ROLE_RANK:
-                    keys[k.strip()] = role.strip()
+            if ":" not in pair:
+                continue
+            parts = [p.strip() for p in pair.split(":")]
+            if len(parts) >= 3 and parts[-2] in ROLE_RANK:
+                # key:role:tenant — the key itself may contain colons, so the
+                # role and tenant are taken from the right.
+                key, role, tenant = ":".join(parts[:-2]), parts[-2], parts[-1]
+                if key and tenant:
+                    keys[key] = role
+                    tenants[key] = tenant
+            elif parts[-1] in ROLE_RANK:
+                key = ":".join(parts[:-1])
+                if key:
+                    keys[key] = parts[-1]
 
         return cls(
+            api_key_tenants=tenants,
             api_key=os.environ.get("COOKIX_API_KEY") or None,
             api_keys=keys,
             rate_limit_rpm=_int("COOKIX_RATE_LIMIT_RPM", 0),
@@ -103,6 +117,26 @@ class ServerConfig:
             if hmac.compare_digest(provided or "", key):
                 matched = role
         return matched
+
+    def tenant_for(self, provided: str | None) -> str | None:
+        """Resolve a presented key to its tenant, or ``None`` for single-tenant.
+
+        Constant-time for the same reason :meth:`role_for` is: the comparison
+        result must not leak which key was close. A key with no tenant configured
+        returns ``None`` and gets the default database, so adding tenants to some
+        keys does not silently relocate the others.
+        """
+        if not self.api_key_tenants:
+            return None
+        matched: str | None = None
+        for key, tenant in self.api_key_tenants.items():
+            if hmac.compare_digest(provided or "", key):
+                matched = tenant
+        return matched
+
+    @property
+    def multi_tenant(self) -> bool:
+        return bool(self.api_key_tenants)
 
     def has_role(self, provided: str | None, required: str) -> bool:
         role = self.role_for(provided)
