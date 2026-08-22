@@ -570,3 +570,29 @@ for untrusted networks, extraction gap measured-or-closed, and — critically �
 **proven in real production over time**. Until Phase 19's lived gate is met, the
 honest status remains "1.0: production-ready for controlled single-node use,
 hardening in progress." We will not relabel that prematurely.
+
+### Where the phases actually stand
+
+| Phase | Status | What closed it, or what is left |
+|---|---|---|
+| 7 scale | ✅ | 10⁶ objects, 0.897→1.490 ms across 1000× |
+| 12 artifacts | ✅ | — |
+| 13 load & soak | ✅ | 328 req/s × 2 h, 0 errors in 2.36 M requests, 20 crashes / 0 loss |
+| 14 write throughput | ✅ | group-commit +534% on Lustre (`fsync` 1019 µs) |
+| 15 Rust core | ❌ **premise refuted** | Built and parity-tested, but ~1.0×: traversal is 4.1% of a query |
+| 16 hardening | ◐ | All code done; **an external security review cannot be self-served** |
+| 17 distributed | ◐ | Streaming, fencing, sharding, failover — all multi-*process*; multi-node untested |
+| 18 open-domain | ✅ **run, negative** | Wins under oracle linking (0.579 vs dense 0.400); **loses end-to-end** (0.378 vs 0.408) |
+| 19 GA mileage | ⛔ **not buildable** | Requires production time. No amount of engineering substitutes. |
+
+Two of these can never be closed by writing code, and it is worth being blunt
+about which: **Phase 16's external review** needs a third party, and **Phase 19**
+needs calendar time under real load. Everything else is now either met or has a
+named, measured reason it is not.
+
+The uncomfortable summary: the *infrastructure* is close to the bar, and two
+long-standing claims got stronger (10⁶ objects, group-commit). But Phase 18's
+answer went the wrong way — end-to-end the engine now measurably **loses** to
+BM25 and to a dense retriever — and Phase 15 found that its own optimisation
+target was misidentified. Better evidence, worse product claim. That is progress,
+but it is not "ready".
