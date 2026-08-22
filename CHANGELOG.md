@@ -6,6 +6,15 @@ All notable changes to CookiX are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- **`loadtest`'s reported memory peak could be lower than its final reading.** The
+  sampler thread stops at the deadline while the end reading is taken after the
+  workers join, so a samples-only maximum missed the tail. The 2-hour soak printed
+  `start 396.0 · peak 396.0 · end 432.0` — which reads as "memory never rose" when
+  it had risen 36 MB, in the one column a soak exists to watch. The peak now
+  includes the start and end readings, and a test asserts it can never undershoot
+  either. `growth` is unchanged (`end - start`, the actual leak signal).
+
 ### Measured (Isambard job 6089743 — the 2-hour soak)
 - **Phase 13's gate met.** 7,200 s · 16 clients · 100,000 objects: **328 req/s**,
   **2,358,636 requests**, **0 errors**, median 44.1 ms / p95 49.3 ms / p99
