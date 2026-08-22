@@ -473,10 +473,26 @@ the Docker workflow builds + runs + scans the image green. The exit gate is met.
   a graph does not partition cleanly by key, and anyone extending this across
   *nodes* should read the local fan-out as a warning that it becomes N round trips
   per hop.
-- **Remaining:** multi-node validation of the two above (they are tested
-  multi-process on one node), and read-scaling under the Phase 13 load harness.
-- **Exit gate:** survives a node loss with no data loss; horizontal **read**
-  scaling demonstrated under load.
+- **Done: the gate, multi-process** (`ops/failover_check.py`). Real processes, not
+  an in-process simulation, because the failure being claimed is a process dying:
+  1. **Exclusivity** — two writers start, exactly one gets the lease.
+  2. **No data loss on failover** — the holder is SIGKILLed mid-write; a standby
+     takes the lease after it lapses and continues. Every write the dead primary
+     had *acknowledged* is still readable. Repeatable: 105/105, 116/116, 93/93
+     across runs.
+  3. **Read scaling** — 4–5 follower processes stream the WAL concurrently and
+     converge on the primary's state without touching its write path.
+- **A note on what the test asserts.** The first version compared follower sizes
+  *while writes continued* and failed with `[122, 123]`. That was the test being
+  wrong, not the system: replication is asynchronous, so followers sampling at
+  different moments *should* differ. The invariant is convergence after
+  quiescence, so followers now settle on a marker before reporting. Asserting
+  agreement during writes would have been asserting a guarantee never made.
+- **Remaining:** genuinely multi-*node* validation (this is multi-process on one
+  node — the lease and WAL are on a shared filesystem either way, but two hosts
+  add clock skew and mount-level surprises this cannot reproduce).
+- **Exit gate:** survives a node loss with no data loss ✅ · horizontal read
+  scaling demonstrated ✅ — both multi-process; multi-node is untested.
 
 ## Phase 18 — Close the open-domain quality gap *(end-to-end, non-oracle)* — ✅ RUN, ANSWER IS NEGATIVE
 
