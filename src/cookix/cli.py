@@ -129,6 +129,19 @@ def _cmd_eval(args: argparse.Namespace) -> int:
         ))
         return 0
 
+    if args.writes:
+        from .eval import run_write_benchmark, to_markdown_writes
+
+        if not args.path:
+            print("error: --writes requires --path to a directory on the "
+                  "filesystem you want to measure (the point is comparing a "
+                  "local path against a networked one).")
+            return 2
+        print(to_markdown_writes(run_write_benchmark(
+            args.path, writes_per_thread=args.writes_per_thread,
+        )))
+        return 0
+
     if args.scale:
         from .eval import DEFAULT_SCALE_SIZES, run_scale_benchmark, to_markdown_scale
 
@@ -220,6 +233,12 @@ def main(argv: list[str] | None = None) -> int:
                     help="run the learned-sheaf residual ablation instead of retrieval")
     ev.add_argument("--perf", action="store_true",
                     help="time the query engine per ablation mode instead of scoring")
+    ev.add_argument("--writes", action="store_true",
+                    help="benchmark write throughput, group-commit vs single-commit, "
+                         "at --path (payoff depends on fsync cost, so compare a "
+                         "local path against a networked one)")
+    ev.add_argument("--writes-per-thread", type=int, default=200,
+                    help="writes per thread for --writes (default: 200)")
     ev.add_argument("--scale", action="store_true",
                     help="benchmark build/latency/memory as the graph grows")
     ev.add_argument("--sizes", type=_size_list, default=None, metavar="N[,N…]",

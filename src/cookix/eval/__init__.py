@@ -80,6 +80,13 @@ from .sheaf_probe import (
     to_markdown_sheaf_probe,
 )
 from .sheaf_study import SheafAblation, run_sheaf_ablation, to_markdown_sheaf
+from .writebench import (
+    WriteReport,
+    WriteRow,
+    measure_fsync_us,
+    run_write_benchmark,
+    to_markdown_writes,
+)
 
 __all__ = [
     "synthetic_corpus",
@@ -120,6 +127,11 @@ __all__ = [
     "DEFAULT_SCALE_SIZES",
     "run_scale_benchmark",
     "to_markdown_scale",
+    "WriteReport",
+    "WriteRow",
+    "measure_fsync_us",
+    "run_write_benchmark",
+    "to_markdown_writes",
     "LoadReport",
     "run_load_test",
     "to_markdown_load",

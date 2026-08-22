@@ -22,6 +22,8 @@ says so in its own words rather than leaving a gap a reader will fill in generou
 | Relation *typing* is reliable; free-text *coverage* is not | extraction relation accuracy 1.000, recall 0.444 — `cookix eval --extraction` |
 | Query latency is near-flat in graph size | **0.897 → 1.490 ms across 1k → 10⁶ objects** — 1.66× for a 1000× larger graph, p95 within 5% of median at every rung. `cookix eval --scale --sizes 1000,10000,50000,200000,1000000`, job 6088982 on a GH200 node. Bare `--scale` stops at 20k. |
 | Handles 10⁶ objects on one node | 10⁶ objects / 4×10⁶ edges built in 69 s, 3121 MB traced, **8425 MB resident**, 674 q/s — same run. Quote the resident figure when sizing a deployment. |
+| WAL group-commit is a large win on `fsync`-bound storage | Lustre (`fsync` 1019 µs): **+97.7%/+131.1%/+534%** at 4/8/16 threads; without it throughput *falls* 1165 → 788 w/s as writers are added. Local disk (`fsync` 70 µs): +84–136%. Neutral at 1 thread. `cookix eval --writes --path <dir>`. The 16-thread Lustre figure is superlinear vs 8 and wants repeating. |
+| Every acknowledged write survives a process kill | `ops/isambard/crash_inject.py` SIGKILLs a writer mid-stream and checks each acked id after recovery; 5/5 rounds locally with zero loss. Distinct from the in-process WAL-truncation tests, which prove replay rather than a dying process. |
 | The durable backend survives crashes, torn writes and concurrent writers | crash-recovery, rollback, concurrency-stress and fuzz test batteries |
 | A symmetric distance cannot represent an asymmetric relation | proved, for *metric-ranked* retrieval (see scope limits below) |
 
@@ -38,6 +40,7 @@ says so in its own words rather than leaving a gap a reader will fill in generou
 | "Learned maps cut residual by 48–62%, so the layer works" | That measurement fitted maps on data *generated to be sheaf-consistent*. It shows Procrustes recovers a linear map when a linear map made the data. It is not evidence of retrieval signal. |
 | "Any embedding exhibits a semantic gap for directed relations" | False. Holds for **metric-ranked** retrieval only. Asymmetric scorers — TransE, ComplEx, RotatE — are not metrics and escape it. Cite them. |
 | "Precision collapse makes vector retrieval fail" | Concentration of measure applies to **isotropic** data. Learned embeddings are anisotropic and concentrate near low-dimensional manifolds, which is why cosine works at n=3072. Asymptotic caution, not observed failure mode. |
+| "Group-commit gives ~3%" | Superseded. That was measured where `fsync` was cheap and concurrency low. See the row above. |
 | "Handles 10⁷ objects" | 10⁶ measured (was 5×10⁴). At the observed 3.1 KB/object traced and ~8.4 KB/object resident, 10⁷ would need ~84 GB resident — inside one node's 460 GB, but unmeasured, and ingest would be ~11 minutes. |
 | "Memory is ~3 KB/object" | That is the `tracemalloc` figure, which counts Python allocations only. Resident is ~8.4 KB/object — 2.7× higher at 10⁶. Quote resident for capacity planning. |
 | "Validated on three multi-hop datasets" | Loaders exist for three; only 2Wiki has been run. And HotpotQA/MuSiQue cannot test the *typed* traversal claim at all — they carry no relation labels, so their chains are untyped reconstructions. Three datasets for hits@k, one for `path_match`. |
