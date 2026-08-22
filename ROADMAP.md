@@ -389,8 +389,30 @@ the Docker workflow builds + runs + scans the image green. The exit gate is met.
   tail leaves the offset before it, so the frame is retried once the writer
   finishes it. Five tests cover streaming, idempotence, rotation, the torn frame,
   and stopping a follower thread cleanly.
-- **Remaining (needs multi-process/multi-node + infra):** automatic **failover** /
-  leader election, and **sharding** by key/namespace.
+- **Done: leader election with fencing** (`cookix.storage.lease.Lease`). An
+  expiring lease on shared storage: acquisition is `O_CREAT|O_EXCL`, so exactly
+  one contender wins; a dead holder's lease expires so failover is possible; and
+  every takeover **bumps a fencing epoch**, which is the part that makes it safe
+  rather than split-brain with extra steps. A leader that stalls (GC pause, paused
+  VM, partition) wakes up still believing it leads — time cannot prevent that,
+  since the two holders do not share a clock — so `check()` refuses a writer whose
+  epoch is stale. Nine tests, including the stalled-leader case and a torn lease
+  file (treated as free, so a half-written lease cannot deadlock the cluster).
+  Not consensus: no quorum, no log agreement — the standard lease pattern for one
+  writer plus warm standbys on a shared mount.
+- **Done: sharding by key** (`backend="sharded"`, `shards=N`). N complete stores,
+  each with its own WAL and lock, routed by a BLAKE2b hash of the object id — not
+  `hash()`, which is salted per process and would have two writers disagreeing
+  about who owns a key. This attacks the write bottleneck Phase 14 measured
+  directly: +54% at 8 threads on a cheap-`fsync` disk. Traversal is transparent to
+  the engine, verified across shard boundaries. **The cost:** `in_edges` fans out
+  to every shard (any node may point at the target), as do `__len__` and
+  `all_ids`. So sharding buys write parallelism and capacity, not query locality —
+  a graph does not partition cleanly by key, and anyone extending this across
+  *nodes* should read the local fan-out as a warning that it becomes N round trips
+  per hop.
+- **Remaining:** multi-node validation of the two above (they are tested
+  multi-process on one node), and read-scaling under the Phase 13 load harness.
 - **Exit gate:** survives a node loss with no data loss; horizontal **read**
   scaling demonstrated under load.
 
