@@ -34,7 +34,7 @@ from pathlib import Path
 from ..model import Edge, KnowledgeObject
 from .base import StorageBackend
 from .memory import InMemoryBackend
-from .wal import WriteAheadLog
+from .wal import WalTruncated, WriteAheadLog
 
 # On-disk snapshot format version. Bumped on any change to the serialised layout;
 # load() refuses a newer version with a clear error rather than mis-reading it.
@@ -72,6 +72,7 @@ class DurableBackend(StorageBackend):
         self.group_commit = group_commit
         self._write_seq = 0
         self._synced_seq = 0
+        self._follow_offset = 0  # byte position a streaming follower resumes from
         self._fsync_lock = threading.Lock()
 
         self._recover()
@@ -102,8 +103,11 @@ class DurableBackend(StorageBackend):
             for obj in self._load_snapshot(self._snap_path).values():
                 self._mem.put(obj)
         # Read records without opening a writable handle (safe for replicas too).
-        for record in WriteAheadLog.read_records(self._wal_path):
+        records, offset = WriteAheadLog.read_records_from(self._wal_path, 0)
+        for record in records:
             self._apply(record)
+        # Where a streaming follower resumes from.
+        self._follow_offset = offset
 
     def refresh(self) -> None:
         """Re-load a read-only replica from disk to pick up the primary's writes.
@@ -111,12 +115,74 @@ class DurableBackend(StorageBackend):
         Rebuilds in-memory state from the latest snapshot + WAL tail. A simple
         point-in-time follower; the primary fsyncs before acknowledging, so a
         refreshed replica sees every committed write up to the moment it reads.
+
+        This is O(whole log). Prefer :meth:`catch_up` for anything repeated.
         """
         if not self._read_only:
             raise RuntimeError("refresh() is for read-only replicas")
         with self._lock:
             self._mem = InMemoryBackend()
             self._recover()
+
+    def catch_up(self) -> int:
+        """Apply only the records appended since the last catch-up. Returns how many.
+
+        Streaming replication, as opposed to :meth:`refresh`'s full rebuild: the
+        follower keeps a byte offset into the primary's WAL and reads forward from
+        it, so the cost is proportional to *new* writes rather than to the whole
+        history. Calling this in a loop is a live follower.
+
+        If the primary folded its WAL into a snapshot, the follower's offset now
+        points past the end of a shorter file. That is not recoverable by reading
+        forward, so we rebuild from the snapshot and resume — the one case where
+        catching up costs a full reload.
+        """
+        if not self._read_only:
+            raise RuntimeError("catch_up() is for read-only replicas")
+        with self._lock:
+            try:
+                records, offset = WriteAheadLog.read_records_from(
+                    self._wal_path, self._follow_offset
+                )
+            except WalTruncated:
+                # Rotation: reload from the snapshot, which already contains the
+                # folded records, then continue from the new log's start.
+                self._mem = InMemoryBackend()
+                self._recover()
+                return -1
+            for record in records:
+                self._apply(record)
+            self._follow_offset = offset
+            return len(records)
+
+    def follow(
+        self,
+        interval: float = 0.25,
+        stop: object | None = None,
+        max_seconds: float | None = None,
+    ) -> int:
+        """Poll :meth:`catch_up` until ``stop`` is set or ``max_seconds`` elapses.
+
+        A deliberately plain poll loop rather than inotify: the primary may be on
+        another node writing to a shared filesystem, where filesystem
+        notifications are not dependable. Returns the total records applied.
+
+        ``stop`` is anything with ``is_set()`` (a :class:`threading.Event`), so a
+        caller can shut a follower down without killing its thread.
+        """
+        import time as _time
+
+        applied = 0
+        started = _time.perf_counter()
+        while True:
+            if stop is not None and stop.is_set():  # type: ignore[attr-defined]
+                return applied
+            n = self.catch_up()
+            if n > 0:
+                applied += n
+            if max_seconds is not None and _time.perf_counter() - started >= max_seconds:
+                return applied
+            _time.sleep(interval)
 
     def _apply(self, record: dict) -> None:
         if record["op"] == "put":

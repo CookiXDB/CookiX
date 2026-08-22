@@ -378,9 +378,19 @@ the Docker workflow builds + runs + scans the image green. The exit gate is met.
   refuses writes/transactions, picks up new writes on refresh). This is the
   read-scaling building block; combined with the existing atomic `backup()` /
   `restore()` it already covers backup + PITR-style recovery.
-- **Remaining (needs multi-process/multi-node + infra):** live WAL **streaming**
-  to replicas (vs manual `refresh()`), automatic **failover** / leader election,
-  and **sharding** by key/namespace.
+- **Done: live WAL streaming.** `DurableBackend.catch_up()` keeps a byte offset
+  into the primary's WAL and applies only records appended since the last call, so
+  a follower costs O(new writes) rather than `refresh()`'s O(entire history).
+  `follow(interval, stop)` is the poll loop; a plain poll rather than inotify
+  because the primary may be on another node behind a shared filesystem, where
+  filesystem notifications are not dependable. A snapshot rotation invalidates the
+  offset — the follower detects it (`WalTruncated`) and reloads from the snapshot
+  instead of silently restarting at zero and re-applying the whole log. A torn
+  tail leaves the offset before it, so the frame is retried once the writer
+  finishes it. Five tests cover streaming, idempotence, rotation, the torn frame,
+  and stopping a follower thread cleanly.
+- **Remaining (needs multi-process/multi-node + infra):** automatic **failover** /
+  leader election, and **sharding** by key/namespace.
 - **Exit gate:** survives a node loss with no data loss; horizontal **read**
   scaling demonstrated under load.
 
