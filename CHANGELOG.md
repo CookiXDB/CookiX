@@ -6,6 +6,35 @@ All notable changes to CookiX are documented here. The format follows
 
 ## [Unreleased]
 
+### Measured (all three datasets, real data)
+- **Phase 18 ran, and the answer is negative.** 2Wiki (12,576), HotpotQA (7,405)
+  and MuSiQue (2,417) all load from real splits. On 2Wiki, 1,000 examples, k=10:
+  oracle-linked CookiX **0.579** vs dense **0.400** vs BM25 **0.408** — the claim
+  the project can make. End-to-end with the surface linker at 59.2% link accuracy,
+  **CookiX loses**: 0.378 against BM25 0.408. That reproduces the published 0.378
+  exactly, so the harness is sound and the gap is entity linking.
+- **Two of the three datasets cannot support the claim, quantified.** The gold
+  answer is the final node of the reconstructed chain in **100%** of HotpotQA and
+  MuSiQue examples — because the loader puts it there, passage supervision giving
+  no relation to build a real chain from — against **56%** for 2Wiki's Wikidata
+  triples. So HotpotQA 0.944 and MuSiQue 0.996 measure the loader, not retrieval,
+  and `CLAIMS.md` marks both unusable. Median nodes reachable within 4 hops is
+  **2** on all three, so `hits@10` never ranks ten candidates.
+- **HotpotQA is reachable again.** Its original host is down on both ports from
+  two networks; the loader now also accepts the HuggingFace parquet
+  redistribution's column-oriented shape, with `ops/isambard/parquet_to_json.py`
+  for the conversion (pyarrow stays a tool, not a dependency).
+
+### Added
+- **Rust hot-path core** (`rust/`, `cookix.rustcore`) — PyO3, abi3-py310, one
+  wheel for 3.10+. Parity-tested to *identical* rankings (32 tests: order, scores,
+  every path's relations and nodes, across seeds/targets/typed chains/hop limits).
+  **It is not faster**: ~1.0x (1.16x/0.89x/1.06x at 3k/10k/30k nodes). Profiled,
+  the Rust traversal is **4.1%** of a query and Python result marshalling is
+  **95.9%**, so Amdahl caps the gain at ~1.04x. The geodesic loop is not the hot
+  path — Phase 7 already made it cheap — so the crate is correct, tested, and
+  currently pointless. Recorded as such rather than shipped as a win.
+
 ### Measured (Isambard, job 6088982 — the full scale ladder)
 - **10⁶ objects, measured.** The ladder now runs 10³ → 10⁶ on one GH200 node:
   median query latency **0.897 → 1.490 ms**, a 1.66× cost for a **1000×** larger

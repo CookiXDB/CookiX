@@ -463,7 +463,7 @@ the Docker workflow builds + runs + scans the image green. The exit gate is met.
 - **Exit gate:** survives a node loss with no data loss; horizontal **read**
   scaling demonstrated under load.
 
-## Phase 18 — Close the open-domain quality gap *(end-to-end, non-oracle)* — ◐ MEASURED
+## Phase 18 — Close the open-domain quality gap *(end-to-end, non-oracle)* — ✅ RUN, ANSWER IS NEGATIVE
 
 - **Done:** a pluggable **entity-linking** stage (`--no-oracle --linker
   {surface,bm25}`). Two linkers, measured on 2WikiMultiHopQA (2,000 dev):
@@ -484,8 +484,37 @@ the Docker workflow builds + runs + scans the image green. The exit gate is met.
   is the maintainer's to run; no number is claimed until it's measured.
 - **Remaining:** the keyed LLM-linker benchmark, a quantified **LLM extractor**, a
   **dense-retriever** baseline, and **HotpotQA** + **MuSiQue** loaders.
-- **Exit gate:** published end-to-end (non-oracle) numbers vs a dense retriever on
-  three datasets, with an honest win/loss verdict.
+- **All three datasets now run on real data** (2Wiki 12,576 · HotpotQA 7,405 ·
+  MuSiQue 2,417). HotpotQA came from the HuggingFace parquet redistribution after
+  the original host (`curtis.ml.cmu.edu`) proved unreachable on both ports from two
+  networks; the loader accepts that column-oriented shape as well as the original.
+- **The dense comparison, 2Wiki, oracle-linked:** CookiX **0.579** vs dense
+  **0.400** vs BM25 **0.408**. That is the claim the project can make.
+- **End-to-end (surface linker, 59.2% link accuracy): CookiX loses.** 0.378
+  against BM25 0.408 and dense 0.400. Reproduces the published 0.378 exactly, so
+  the harness is sound — the gap is entity linking, and it is not closed.
+- **Two of the three datasets cannot support the claim, and now we can say why.**
+  Measured over 250 examples each, the fraction of questions whose gold answer is
+  the final node of the reconstructed chain:
+
+  | dataset | nodes | median reach @4 hops | answer planted by the loader |
+  |---|---|---|---|
+  | 2Wiki | 7,755 | 2 | **56%** |
+  | HotpotQA | 10,470 | 2 | **100%** |
+  | MuSiQue | 11,443 | 2 | **100%** |
+
+  For HotpotQA and MuSiQue the answer is reachable *by construction* — the loader
+  puts it at the end of the chain, because passage-level supervision gives no
+  relation to build a real one from. Hence HotpotQA 0.944 and MuSiQue 0.996: those
+  measure the loader, not retrieval. 2Wiki sits at 56% because its chains are real
+  Wikidata triples. Also note median reach is **2** everywhere, so `hits@10` never
+  ranks ten candidates for CookiX while BM25 and dense rank thousands of
+  documents.
+- **Exit gate:** published end-to-end numbers vs a dense retriever on three
+  datasets ✅ (run, and published above) — with an honest verdict: **CookiX wins
+  under oracle linking and loses end-to-end**, and only one of the three datasets
+  can carry the typed-traversal claim at all. "Three datasets" turns out to be the
+  wrong bar; what is needed is one more dataset with *real relation labels*.
 
 ## Phase 19 — Production mileage & GA *(the part only time buys)* — ◐ GROUNDWORK DONE
 
