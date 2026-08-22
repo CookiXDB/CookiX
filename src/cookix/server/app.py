@@ -28,6 +28,7 @@ from .security import (
     extract_key,
     log_request,
 )
+from .tracing import get_tracer
 
 _LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 
@@ -140,7 +141,15 @@ def create_app(
 
     cfg = config or ServerConfig.from_env()
     metrics = Metrics()
-    limiter = RateLimiter(cfg.rate_limit_rpm)
+    # A shared counter store makes the configured limit mean what it says behind
+    # `uvicorn --workers N`; without one, each worker enforces it separately.
+    counter_store = None
+    if cfg.redis_url:
+        from .security import RedisCounterStore
+
+        counter_store = RedisCounterStore(cfg.redis_url)
+    limiter = RateLimiter(cfg.rate_limit_rpm, store=counter_store)
+    tracer = get_tracer(cfg.otel_endpoint)
 
     app = FastAPI(title="CookiX", version=_version())
 
@@ -371,15 +380,18 @@ def create_app(
                 max_hops = max(1, min(int(max_hops), cfg.max_hops_limit))
             except (TypeError, ValueError):
                 raise HTTPException(status_code=422, detail="max_hops must be an integer") from None
-        results = rdb.query(
-            payload.get("query"),
-            anchor=payload.get("anchor"),
-            relation=payload.get("relation"),
-            target=payload.get("target"),
-            k=k,
-            mode=payload.get("mode", "reasoning"),
-            max_hops=max_hops,
-        )
+        with tracer.span("cookix.query", mode=str(payload.get("mode", "reasoning")),
+                         k=k, has_anchor=bool(payload.get("anchor"))) as sp:
+            results = rdb.query(
+                payload.get("query"),
+                anchor=payload.get("anchor"),
+                relation=payload.get("relation"),
+                target=payload.get("target"),
+                k=k,
+                mode=payload.get("mode", "reasoning"),
+                max_hops=max_hops,
+            )
+            sp.set_attribute("results", len(results))
         return {"results": [_serialize_result(r) for r in results]}
 
     @app.get("/")

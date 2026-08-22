@@ -100,3 +100,166 @@ def test_invalid_document_is_rejected():
     client = TestClient(create_app(umbrella_db()))
     r = client.post("/api/insert", json={"document": "not-an-object"})
     assert r.status_code == 422
+
+
+# --------------------------------------------------------------------------- #
+# Rate-limit counter stores. The limit only means what it says if the count is
+# shared: behind `uvicorn --workers 4` a process-local dict turns a configured
+# 600/min into 2400/min, silently.
+# --------------------------------------------------------------------------- #
+def test_memory_store_counts_per_client_and_window():
+    from cookix.server.security import MemoryCounterStore
+
+    store = MemoryCounterStore()
+    assert store.incr("a", window=60, ttl=120) == 1
+    assert store.incr("a", window=60, ttl=120) == 2
+    assert store.incr("b", window=60, ttl=120) == 1, "clients must not share a count"
+    assert store.incr("a", window=120, ttl=120) == 1, "a new window resets"
+
+
+def test_memory_store_is_atomic_under_threads():
+    """Concurrent increments must not lose counts, or the limit leaks."""
+    import threading
+
+    from cookix.server.security import MemoryCounterStore
+
+    store = MemoryCounterStore()
+    seen: list[int] = []
+    lock = threading.Lock()
+
+    def hit():
+        for _ in range(50):
+            v = store.incr("shared", window=60, ttl=120)
+            with lock:
+                seen.append(v)
+
+    threads = [threading.Thread(target=hit) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    # 8 threads x 50 increments must produce exactly the values 1..400, once each.
+    assert sorted(seen) == list(range(1, 401))
+
+
+def test_limiter_shares_a_store_across_instances():
+    """Two 'workers' with one store must enforce one combined limit."""
+    from cookix.server.security import MemoryCounterStore, RateLimiter
+
+    store = MemoryCounterStore()
+    worker_a = RateLimiter(3, store=store)
+    worker_b = RateLimiter(3, store=store)
+    assert worker_a.check("c")[0] is True
+    assert worker_b.check("c")[0] is True
+    assert worker_a.check("c")[0] is True
+    # Fourth request against a limit of 3, whichever worker sees it.
+    allowed, retry = worker_b.check("c")
+    assert allowed is False
+    assert 0 < retry <= 60
+
+
+def test_separate_stores_do_not_share_a_limit():
+    """The failure mode this exists to prevent, made explicit."""
+    from cookix.server.security import RateLimiter
+
+    a, b = RateLimiter(1), RateLimiter(1)   # independent default stores
+    assert a.check("c")[0] is True
+    assert b.check("c")[0] is True          # b has its own count: limit doubled
+    assert a.check("c")[0] is False
+
+
+def test_redis_store_uses_atomic_incr_and_sets_a_ttl():
+    """Logic is testable without a Redis server, via an injected client."""
+    from cookix.server.security import RedisCounterStore
+
+    class FakeRedis:
+        def __init__(self):
+            self.counts: dict[str, int] = {}
+            self.expires: dict[str, int] = {}
+
+        def incr(self, key):
+            self.counts[key] = self.counts.get(key, 0) + 1
+            return self.counts[key]
+
+        def expire(self, key, ttl):
+            self.expires[key] = ttl
+
+    fake = FakeRedis()
+    store = RedisCounterStore(client=fake, prefix="p:")
+    assert store.incr("client", window=60, ttl=120) == 1
+    assert store.incr("client", window=60, ttl=120) == 2
+    assert "p:client:60" in fake.counts
+    # The TTL is set once, on the first hit of the window — not on every request.
+    assert fake.expires == {"p:client:60": 120}
+
+
+# --------------------------------------------------------------------------- #
+# Tracing. The requirement is that it never affects serving: telemetry is
+# optional, and a broken collector must not turn into failed requests.
+# --------------------------------------------------------------------------- #
+def test_tracing_is_off_by_default_and_spans_are_safe_to_use():
+    from cookix.server.tracing import NoopTracer, get_tracer
+
+    tracer = get_tracer(None)
+    assert isinstance(tracer, NoopTracer)
+    assert tracer.enabled is False
+    # A no-op span must accept everything a real one does, so call sites need no
+    # conditionals.
+    with tracer.span("x", a=1, b="two") as sp:
+        sp.set_attribute("c", 3)
+        sp.set_status("ok")
+        sp.record_exception(ValueError("ignored"))
+
+
+def test_tracing_falls_back_to_noop_when_the_dependency_is_missing(monkeypatch):
+    """A configured endpoint with no OpenTelemetry installed must not raise."""
+    import builtins
+
+    from cookix.server.tracing import NoopTracer, get_tracer
+
+    real_import = builtins.__import__
+
+    def blocked(name, *args, **kwargs):
+        if name.startswith("opentelemetry"):
+            raise ImportError("blocked for the test")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", blocked)
+    tracer = get_tracer("http://collector:4318/v1/traces")
+    assert isinstance(tracer, NoopTracer), "a missing dep must degrade, not fail"
+
+
+def test_a_traced_span_propagates_the_exception_it_records():
+    """Recording must not swallow — an error has to keep travelling."""
+    from cookix.server.tracing import OtelTracer
+
+    class FakeSpan:
+        def __init__(self):
+            self.recorded: list[BaseException] = []
+            self.attrs: dict = {}
+
+        def set_attribute(self, k, v):
+            self.attrs[k] = v
+
+        def record_exception(self, exc):
+            self.recorded.append(exc)
+
+    class FakeTracer:
+        def __init__(self):
+            self.span_obj = FakeSpan()
+
+        def start_as_current_span(self, name):
+            from contextlib import contextmanager
+
+            @contextmanager
+            def cm():
+                yield self.span_obj
+            return cm()
+
+    fake = FakeTracer()
+    tracer = OtelTracer(fake)
+    with pytest.raises(ValueError):
+        with tracer.span("op", k=1):
+            raise ValueError("boom")
+    assert fake.span_obj.attrs == {"k": 1}
+    assert len(fake.span_obj.recorded) == 1

@@ -354,7 +354,7 @@ the Docker workflow builds + runs + scans the image green. The exit gate is met.
 - **Exit gate:** Rust and Python produce identical rankings; a documented
   end-to-end speedup; wheels build for Linux/macOS/Windows.
 
-## Phase 16 — Public-facing & multi-tenant hardening — ◐ PARTIAL
+## Phase 16 — Public-facing & multi-tenant hardening — ◐ ALL BUT EXTERNAL REVIEW
 
 - **Done:** **API-key roles** — keys map to `read` < `write` < `admin`; read
   endpoints require `read`, mutations require `write` (`403` on insufficient
@@ -371,10 +371,26 @@ the Docker workflow builds + runs + scans the image green. The exit gate is met.
   nothing, and it does not appear in `/api/graph` either. Keys with no tenant keep
   using the default database, so adding tenants to some keys does not relocate the
   others, and a deployment without `tenant_db` behaves exactly as before.
-- **Remaining:** **distributed rate limiting** (shared store like Redis — needs
-  that infra), **OpenTelemetry** tracing, and TLS / reverse-proxy reference
-  configs. An external security review is also part of the gate — that one cannot
-  be self-served, by definition.
+- **Done: distributed rate limiting.** The limiter's counter store is now
+  pluggable (`CounterStore`). The default is process-local, which is *wrong*
+  behind `uvicorn --workers N` — each worker enforces the limit separately, so a
+  configured 600/min is really 2400/min and nothing warns you.
+  `COOKIX_REDIS_URL` switches to Redis `INCR`, atomic server-side, so the number
+  means what it says. Tested with an injected fake client and with a test that
+  demonstrates the un-shared failure mode explicitly.
+- **Done: OpenTelemetry tracing.** `COOKIX_OTEL_ENDPOINT` +
+  `pip install "cookix[otel]"`; the query path is spanned. Off by default and
+  fail-safe by construction: a missing dependency, bad endpoint or broken exporter
+  all degrade to a no-op tracer with a log line, because losing telemetry is
+  acceptable and refusing to serve is not.
+- **Done: TLS / reverse-proxy reference configs and a pen-test checklist** —
+  `docs/deployment/multi-tenant.md`, with working Caddy and nginx configs, the
+  full environment surface, and a checklist whose first ten rows are covered by
+  the automated suite. It also states what the deployment does *not* give you
+  (per-tenant quotas, tenant deletion/export, rate limiting without Redis).
+- **Remaining: an external security review.** Cannot be self-served, by anyone —
+  the checklist is a starting point for a reviewer, not a substitute for one.
+  This is the only thing standing between Phase 16 and its gate.
 - **Exit gate:** a documented multi-tenant deployment, an external security
   review with high/criticals resolved, and a pen-test checklist run.
 

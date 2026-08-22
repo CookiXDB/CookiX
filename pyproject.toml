@@ -49,13 +49,20 @@ kuzu = ["kuzu>=0.4"]
 llm = ["anthropic>=0.40"]
 # Dense bi-encoder baseline for the benchmark (the vector-database comparison).
 dense = ["sentence-transformers>=3.0"]
+# Shared rate-limit counters across processes/hosts (multi-worker deployments).
+redis = ["redis>=5.0"]
+# Distributed tracing (OTLP/HTTP). Off unless COOKIX_OTEL_ENDPOINT is set.
+otel = [
+    "opentelemetry-sdk>=1.25",
+    "opentelemetry-exporter-otlp-proto-http>=1.25",
+]
 # HTTP server + browser reasoning-path explorer UI (`cookix serve`).
 server = ["fastapi>=0.110", "uvicorn>=0.27", "pydantic>=2.0"]
 # Everything end users might want.
 all = [
     "ripser>=0.6", "persim>=0.3", "scipy>=1.10", "kuzu>=0.4", "anthropic>=0.40",
     "fastapi>=0.110", "uvicorn>=0.27", "pydantic>=2.0",
-    "sentence-transformers>=3.0",
+    "sentence-transformers>=3.0", "redis>=5.0",
 ]
 # Development + CI.
 dev = [

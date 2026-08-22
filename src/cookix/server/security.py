@@ -27,6 +27,7 @@ import logging
 import os
 import threading
 import time
+from abc import ABC, abstractmethod
 from collections import defaultdict
 from dataclasses import dataclass, field
 
@@ -50,6 +51,8 @@ class ServerConfig:
     max_hops_limit: int = 8          # upper bound on traversal depth
     read_only: bool = False          # reject mutations
     enable_metrics: bool = True
+    redis_url: str | None = None     # share rate-limit counts across processes
+    otel_endpoint: str | None = None  # OTLP/HTTP traces endpoint; off when unset
     allow_insecure: bool = False     # permit binding a public iface without auth
 
     @classmethod
@@ -81,6 +84,8 @@ class ServerConfig:
                     keys[key] = parts[-1]
 
         return cls(
+            redis_url=os.environ.get("COOKIX_REDIS_URL") or None,
+            otel_endpoint=os.environ.get("COOKIX_OTEL_ENDPOINT") or None,
             api_key_tenants=tenants,
             api_key=os.environ.get("COOKIX_API_KEY") or None,
             api_keys=keys,
@@ -200,28 +205,109 @@ class Metrics:
 # --------------------------------------------------------------------------- #
 # Fixed-window rate limiter
 # --------------------------------------------------------------------------- #
-class RateLimiter:
-    """Per-client fixed-window limiter: ``limit`` requests per 60-second window."""
+class CounterStore(ABC):
+    """Where a rate limiter keeps its per-window counts.
 
-    def __init__(self, limit_per_minute: int) -> None:
-        self.limit = limit_per_minute
+    Split out because the limit means different things depending on where the
+    count lives. In one process an in-memory dict is exactly right. Behind
+    ``uvicorn --workers 4`` it is not: each worker keeps its own dict, so a
+    configured 600/min is really 2400/min and the limit silently stops being the
+    limit. A shared store makes the number mean what it says.
+    """
+
+    @abstractmethod
+    def incr(self, key: str, window: int, ttl: int) -> int:
+        """Increment the count for ``key`` in ``window`` and return the new value.
+
+        Must be atomic: two concurrent callers must not both read the same value
+        and both write value+1, or the limit leaks by the number of racers.
+        """
+
+
+class MemoryCounterStore(CounterStore):
+    """Process-local counts. Correct for a single process; see :class:`CounterStore`."""
+
+    def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._windows: dict[str, tuple[int, int]] = {}  # client -> (window_start, count)
+        self._counts: dict[tuple[str, int], int] = {}
+
+    def incr(self, key: str, window: int, ttl: int) -> int:
+        with self._lock:
+            # Drop windows that can no longer be consulted, so a long-lived
+            # server does not accumulate one entry per client per minute forever.
+            if len(self._counts) > 10_000:
+                self._counts = {
+                    k: v for k, v in self._counts.items() if k[1] >= window
+                }
+            new = self._counts.get((key, window), 0) + 1
+            self._counts[(key, window)] = new
+            return new
+
+
+class RedisCounterStore(CounterStore):
+    """Counts shared across processes and hosts, via Redis ``INCR``.
+
+    ``INCR`` is atomic server-side, which is the property the contract needs —
+    the increment and the read are one operation, so concurrent workers cannot
+    both see the pre-increment value. The key carries the window, so expiry is
+    just a TTL and no sweeping is required.
+
+    Requires ``pip install "cookix[redis]"``; ``client`` is injectable so the
+    logic is testable without a server (as with the LLM extractor and linker).
+    """
+
+    def __init__(self, url: str = "redis://localhost:6379/0",
+                 client: object | None = None, prefix: str = "cookix:rl:") -> None:
+        self.prefix = prefix
+        if client is not None:
+            self._redis = client
+        else:  # pragma: no cover - needs the optional dep + a server
+            try:
+                import redis
+            except ImportError as exc:
+                raise ImportError(
+                    'RedisCounterStore requires redis-py. '
+                    'Install with: pip install "cookix[redis]"'
+                ) from exc
+            self._redis = redis.Redis.from_url(url)
+
+    def incr(self, key: str, window: int, ttl: int) -> int:
+        full = f"{self.prefix}{key}:{window}"
+        count = int(self._redis.incr(full))  # type: ignore[attr-defined]
+        if count == 1:
+            # First hit in this window: set the TTL so the key cleans itself up.
+            self._redis.expire(full, ttl)  # type: ignore[attr-defined]
+        return count
+
+
+class RateLimiter:
+    """Per-client fixed-window limiter: ``limit`` requests per 60-second window.
+
+    Pass a ``store`` to share counts across processes; the default keeps them in
+    this process, which under multiple workers means the effective limit is the
+    configured one times the worker count.
+    """
+
+    WINDOW = 60
+
+    def __init__(self, limit_per_minute: int, store: CounterStore | None = None) -> None:
+        self.limit = limit_per_minute
+        self.store = store or MemoryCounterStore()
 
     def check(self, client: str) -> tuple[bool, int]:
         """Return ``(allowed, retry_after_seconds)``."""
         if self.limit <= 0:
             return True, 0
         now = int(time.time())
-        window = now - (now % 60)
-        with self._lock:
-            start, count = self._windows.get(client, (window, 0))
-            if start != window:
-                start, count = window, 0
-            if count >= self.limit:
-                return False, 60 - (now % 60)
-            self._windows[client] = (start, count + 1)
-            return True, 0
+        window = now - (now % self.WINDOW)
+        retry_after = self.WINDOW - (now % self.WINDOW)
+        # Count first, then compare: incrementing past the limit is harmless and
+        # keeps the store contract to a single atomic operation, which is what
+        # makes a shared backend safe under concurrency.
+        count = self.store.incr(client, window, ttl=self.WINDOW * 2)
+        if count > self.limit:
+            return False, retry_after
+        return True, 0
 
 
 # --------------------------------------------------------------------------- #
