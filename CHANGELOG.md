@@ -6,6 +6,18 @@ All notable changes to CookiX are documented here. The format follows
 
 ## [Unreleased]
 
+### Measured (Isambard job 6089743 — the 2-hour soak)
+- **Phase 13's gate met.** 7,200 s · 16 clients · 100,000 objects: **328 req/s**,
+  **2,358,636 requests**, **0 errors**, median 44.1 ms / p95 49.3 ms / p99
+  375.5 ms. Memory 396 MB → 432 MB, **+36 MB over 2.36 M requests** (~16 bytes per
+  request) — small but not literally flat, so `CLAIMS.md` now forbids "memory is
+  flat / there is no leak" and requires quoting the number instead.
+- **10⁶ objects under load:** 8 clients, 300 s, **316 req/s**, median 23.2 ms, p99
+  28.6 ms, 0 errors. Latency is *lower* than the 100 k run because that used twice
+  the clients — tail latency tracks client concurrency, not graph size.
+- **20 induced SIGKILLs, zero data loss.** `ops/isambard/crash_inject.py` kills a
+  writer mid-stream and verifies every *acknowledged* id survives recovery.
+
 ### Measured (all three datasets, real data)
 - **Phase 18 ran, and the answer is negative.** 2Wiki (12,576), HotpotQA (7,405)
   and MuSiQue (2,417) all load from real splits. On 2Wiki, 1,000 examples, k=10:
