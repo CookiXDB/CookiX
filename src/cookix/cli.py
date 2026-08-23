@@ -98,6 +98,19 @@ def _cmd_eval(args: argparse.Namespace) -> int:
         print(to_markdown_sheaf_probe(report))
         return 0
 
+    if args.linker_recall:
+        from .eval import load_2wiki, load_hotpotqa, load_musique
+        from .eval.linking import shortlist_recall, to_markdown_recall
+
+        if not args.path:
+            print("error: --linker-recall requires --path to the dataset JSON")
+            return 2
+        loaders = {"2wiki": load_2wiki, "hotpotqa": load_hotpotqa,
+                   "musique": load_musique}
+        ds = loaders[args.dataset or "2wiki"](args.path, limit=args.limit)
+        print(to_markdown_recall(shortlist_recall(ds, achieved=args.achieved)))
+        return 0
+
     if args.dataset:
         from .eval import (
             load_2wiki,
@@ -260,6 +273,12 @@ def main(argv: list[str] | None = None) -> int:
                          "locally served open-weights model over an OpenAI-compatible "
                          "endpoint (COOKIX_OPEN_BASE_URL / COOKIX_OPEN_MODEL) — no key, "
                          "no per-call cost; 'llm' is the hosted path and needs an API key")
+    ev.add_argument("--linker-recall", action="store_true",
+                    help="measure recall@k of the candidate generator — separates "
+                         "'the shortlist is the ceiling' from 'the picker is weak'")
+    ev.add_argument("--achieved", type=float, default=None,
+                    help="with --linker-recall: a picker's measured link accuracy, "
+                         "to show the headroom it left")
     ev.add_argument("--dense", action="store_true",
                     help="with --dataset: also score a dense bi-encoder baseline "
                          '(the vector-DB family; needs pip install "cookix[dense]")')

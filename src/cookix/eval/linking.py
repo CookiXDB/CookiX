@@ -23,6 +23,7 @@ import math
 import re
 from collections import Counter
 from collections.abc import Iterable
+from dataclasses import dataclass
 
 from .datasets import BM25Retriever, normalise_entity
 
@@ -211,6 +212,12 @@ class OpenModelEntityLinker:
         self.calls = 0
         self.failures = 0
         self.last_error: str | None = None
+        # Transport failures are not the only silent fallback. If the model's
+        # reply matches no candidate, _match returns candidates[0] — the surface
+        # linker's answer — and the run looks like a model that picks badly rather
+        # than a reply that was never understood. Count those separately.
+        self.unmatched = 0
+        self.last_unmatched: str | None = None
 
     # ------------------------------------------------------------------ #
     def _post(self, payload: dict) -> str:
@@ -276,15 +283,24 @@ class OpenModelEntityLinker:
         """
         if not self.calls:
             return "no model calls were made (every question had a single candidate)"
-        rate = self.failures / self.calls
+        fail_rate = self.failures / self.calls
+        unmatched_rate = self.unmatched / self.calls
+        # Either path ends in the surface linker's answer, so either one at scale
+        # means the number reported is not the model's.
+        degraded = fail_rate + unmatched_rate
         verdict = (
-            "UNUSABLE — the reported accuracy is the surface linker's"
-            if rate > 0.5 else
-            "degraded" if self.failures else "ok"
+            "UNUSABLE — the reported accuracy is largely the surface linker's"
+            if degraded > 0.5 else
+            "degraded" if degraded > 0.05 else "ok"
         )
-        detail = f" · last error: {self.last_error}" if self.last_error else ""
+        detail = ""
+        if self.last_error:
+            detail += f" · last error: {self.last_error}"
+        if self.last_unmatched:
+            detail += f" · last unmatched reply: {self.last_unmatched!r}"
         return (f"{self.calls} calls, {self.failures} failed "
-                f"({rate:.1%}) — {verdict}{detail}")
+                f"({fail_rate:.1%}), {self.unmatched} unmatched "
+                f"({unmatched_rate:.1%}) — {verdict}{detail}")
 
     def _match(self, raw: str, candidates: list[str]) -> str | None:
         # Open models are chattier than hosted ones, so strip the usual wrappers
@@ -301,7 +317,105 @@ class OpenModelEntityLinker:
         for c in candidates:
             if c == norm or c in norm or norm in c:
                 return c
+        # Nothing matched: fall back, but record what the model actually said so
+        # the cause is visible instead of being absorbed into the accuracy figure.
+        self.unmatched += 1
+        self.last_unmatched = raw[:200]
         return candidates[0]
+
+
+# --------------------------------------------------------------------------- #
+# Diagnostic: is the shortlist the ceiling, or the picker?
+# --------------------------------------------------------------------------- #
+@dataclass
+class RecallReport:
+    """Recall@k of the candidate generator, and what it implies for any picker."""
+
+    n: int
+    recall_at: dict[int, float]
+    achieved: float | None = None   # a picker's measured link accuracy, if known
+
+
+def shortlist_recall(
+    dataset: object,
+    ks: tuple[int, ...] = (1, 5, 10, 20, 50, 100),
+    achieved: float | None = None,
+) -> RecallReport:
+    """Does the gold anchor even appear in the surface linker's top-k?
+
+    This separates two very different diagnoses that a single link-accuracy
+    number cannot. If recall@20 is high but a model picking from those 20 only
+    reaches 57%, the *picker* is weak and a better model should help. If
+    recall@20 is itself near 57%, the shortlist is the ceiling — the right entity
+    is not among the candidates, so no picker can do better and improving the
+    model is wasted effort.
+
+    Measured after the observation that a 20B reasoning model moved link accuracy
+    by +0.2 points over exact name matching, which is the signature of a capped
+    candidate set rather than a weak chooser.
+    """
+    from .datasets import _evaluable, build_graph, normalise_entity
+
+    _db, entity_text = build_graph(dataset)  # type: ignore[arg-type]
+    nodes = set(entity_text) | {
+        normalise_entity(x)
+        for ex in dataset.examples  # type: ignore[attr-defined]
+        for s, _, o in ex.evidences
+        for x in (s, o)
+    }
+    evaluable = [
+        ex for ex in dataset.examples  # type: ignore[attr-defined]
+        if _evaluable(ex, nodes)
+    ]
+    surface = SurfaceFormLinker(nodes)
+
+    biggest = max(ks)
+    hits = dict.fromkeys(ks, 0)
+    for ex in evaluable:
+        gold = normalise_entity(ex.anchor) if ex.anchor else None
+        if gold is None:
+            continue
+        ranked = surface.rank(ex.question, biggest)
+        try:
+            position = ranked.index(gold) + 1
+        except ValueError:
+            continue                      # gold is nowhere in the top `biggest`
+        for k in ks:
+            if position <= k:
+                hits[k] += 1
+
+    n = len(evaluable)
+    return RecallReport(
+        n=n,
+        recall_at={k: (hits[k] / n if n else 0.0) for k in ks},
+        achieved=achieved,
+    )
+
+
+def to_markdown_recall(report: RecallReport) -> str:
+    lines = [
+        "### Candidate-generator recall (surface linker)",
+        "",
+        f"{report.n} evaluable examples · is the gold anchor in the top k?",
+        "",
+        "| k | recall@k |",
+        "|---|---|",
+    ]
+    for k, r in sorted(report.recall_at.items()):
+        lines.append(f"| {k} | {r:.3f} |")
+    lines.append("")
+    at20 = report.recall_at.get(20)
+    if at20 is not None and report.achieved is not None:
+        gap = at20 - report.achieved
+        lines.append(
+            f"A picker choosing from the top 20 cannot exceed **{at20:.3f}**. "
+            f"Measured link accuracy is {report.achieved:.3f}, leaving "
+            f"{gap:+.3f} of headroom — "
+            + ("so the shortlist is the binding constraint and a better picker "
+               "buys almost nothing." if gap < 0.05 else
+               "so there is room for a better picker to help.")
+        )
+    return "\n".join(lines)
 
 
 def make_linker(strategy: str, nodes: Iterable[str], entity_text: dict[str, str]):

@@ -209,10 +209,31 @@ def test_open_linker_counts_failures_instead_of_hiding_them():
 def test_open_linker_health_is_clean_when_the_endpoint_answers():
     from cookix.eval.linking import OpenModelEntityLinker
 
-    linker = OpenModelEntityLinker(_NODES, transport=lambda p: "beta entity")
+    # Reply must actually be one of the candidates, or it counts as unmatched.
+    linker = OpenModelEntityLinker(_NODES, transport=lambda p: "xawery zulawski")
     linker.link(_Q)
     assert linker.failures == 0
+    assert linker.unmatched == 0
     assert linker.health().endswith("ok")
+
+
+def test_open_linker_counts_unmatched_replies_separately():
+    """A reply that matches no candidate also ends in the surface answer.
+
+    Counting only transport failures gave a misleading "0 failed — ok" on a run
+    whose accuracy was 57.4% against a shortlist containing the right answer 99.1%
+    of the time. Either path — a failed call or an unparseable reply — returns
+    candidates[0], so both have to be visible.
+    """
+    from cookix.eval.linking import OpenModelEntityLinker
+
+    linker = OpenModelEntityLinker(_NODES, transport=lambda p: "not a candidate at all")
+    for _ in range(4):
+        linker.link(_Q)
+    assert linker.failures == 0
+    assert linker.unmatched == 4
+    assert "UNUSABLE" in linker.health()
+    assert "unmatched reply" in linker.health()
 
 
 def test_open_linker_timeout_allows_for_a_slow_local_model():
