@@ -35,14 +35,32 @@ def load(model_path: str, dtype: str) -> tuple[object, object]:
 
     log.info("loading %s", model_path)
     tok = AutoTokenizer.from_pretrained(model_path)
-    torch_dtype = {"bfloat16": torch.bfloat16, "float16": torch.float16}.get(dtype)
-    model = AutoModelForCausalLM.from_pretrained(model_path, torch_dtype=torch_dtype)
+    resolved = {"bfloat16": torch.bfloat16, "float16": torch.float16}.get(dtype)
+
+    # `dtype`, not `torch_dtype` — the latter is deprecated in transformers 5.
+    # `device_map` places the weights during load rather than after, which a
+    # quantized checkpoint requires: MXFP4 (what gpt-oss ships as) refuses to
+    # load without accelerate and cannot simply be `.to("cuda")` afterwards.
+    kwargs: dict = {"dtype": resolved}
     if torch.cuda.is_available():
-        model = model.to("cuda")
-        log.info("on cuda: %s", torch.cuda.get_device_name(0))
+        kwargs["device_map"] = "cuda:0"
     else:
         # Loud, because a 20B model on CPU will look like a hang, not an error.
         log.warning("CUDA NOT AVAILABLE — generation will be unusably slow")
+
+    try:
+        model = AutoModelForCausalLM.from_pretrained(model_path, **kwargs)
+    except ImportError as exc:
+        # Name the fix rather than making the reader chase a stack trace.
+        raise SystemExit(
+            f"model load failed: {exc}\n"
+            "  A quantized checkpoint needs extra packages in the venv, e.g.\n"
+            "    pip install accelerate\n"
+            "  MXFP4 checkpoints (gpt-oss) require it; plain bf16 ones do not."
+        ) from exc
+
+    if torch.cuda.is_available():
+        log.info("on cuda: %s", torch.cuda.get_device_name(0))
     model.eval()
     return model, tok
 
@@ -68,7 +86,34 @@ def generate(messages: list[dict], max_tokens: int, temperature: float) -> str:
             pad_token_id=_TOKENIZER.eos_token_id,
         )
     generated = out[0][inputs["input_ids"].shape[-1]:]
-    return _TOKENIZER.decode(generated, skip_special_tokens=True)
+    # Keep the special tokens so channel markers survive, then extract the answer.
+    raw = _TOKENIZER.decode(generated, skip_special_tokens=False)
+    return _final_channel(raw)
+
+
+def _final_channel(raw: str) -> str:
+    """Return the model's answer, discarding any reasoning channel.
+
+    Reasoning models (gpt-oss and friends) emit a harmony-style transcript —
+    ``<|channel|>analysis<|message|>…<|channel|>final<|message|>ANSWER`` — and
+    decoding with ``skip_special_tokens=True`` silently glues the channels
+    together, so the caller receives "analysisThe user wants…" instead of an
+    answer. For an entity linker that is the worst possible failure: the parse
+    finds no entity, falls back to the top surface candidate every time, and the
+    benchmark reports a *working linker with poor accuracy* rather than a bug.
+
+    So take the text after the last ``final`` marker when one is present, and
+    otherwise strip the special tokens as before.
+    """
+    import re as _re
+
+    if "<|channel|>final<|message|>" in raw:
+        raw = raw.rsplit("<|channel|>final<|message|>", 1)[1]
+    elif "<|start|>assistant<|message|>" in raw:
+        raw = raw.rsplit("<|start|>assistant<|message|>", 1)[1]
+    # Drop any trailing control tokens and any remaining marker noise.
+    raw = _re.sub(r"<\|[^|>]*\|>", " ", raw)
+    return raw.strip()
 
 
 class Handler(BaseHTTPRequestHandler):
