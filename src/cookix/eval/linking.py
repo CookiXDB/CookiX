@@ -195,6 +195,7 @@ class OpenModelEntityLinker:
         api_key: str = "not-needed",
         transport: object | None = None,
         entity_text: dict[str, str] | None = None,
+        entity_titles: dict[str, str] | None = None,
     ) -> None:
         nodes = list(nodes)
         self._surface = SurfaceFormLinker(nodes)
@@ -203,6 +204,10 @@ class OpenModelEntityLinker:
         # war" are near-indistinguishable as strings. A snippet of each entity's
         # own text gives the model something to actually choose on.
         self._entity_text = entity_text or {}
+        # Original titles, so the candidate list is legible. Normalisation strips
+        # the qualifiers that tell two entities apart — "Polish-Russian War
+        # (film)" and "Polish-Russian War" both become "polish russian war".
+        self._entity_titles = entity_titles or {}
         self._node_set = set(nodes)
         self._base_url = base_url.rstrip("/")
         self._model = model
@@ -266,8 +271,9 @@ class OpenModelEntityLinker:
         shuffled = self._shuffled(question, candidates)
         lines = []
         for i, c in enumerate(shuffled, start=1):
+            label = self._entity_titles.get(c, c)
             snippet = " ".join(self._entity_text.get(c, "").split()[:14])
-            lines.append(f"{i}. {c}" + (f" — {snippet}" if snippet else ""))
+            lines.append(f"{i}. {label}" + (f" — {snippet}" if snippet else ""))
         listing = "\n".join(lines)
         prompt = (
             "Below is a question and a numbered list of candidate entities.\n"
@@ -486,7 +492,12 @@ def to_markdown_recall(report: RecallReport) -> str:
     return "\n".join(lines)
 
 
-def make_linker(strategy: str, nodes: Iterable[str], entity_text: dict[str, str]):
+def make_linker(
+    strategy: str,
+    nodes: Iterable[str],
+    entity_text: dict[str, str],
+    entity_titles: dict[str, str] | None = None,
+):
     """Factory: ``"surface"`` (default), ``"bm25"``, ``"open"`` or ``"llm"``.
 
     ``"open"`` talks to a locally served open-weights model over an
@@ -507,6 +518,7 @@ def make_linker(strategy: str, nodes: Iterable[str], entity_text: dict[str, str]
             base_url=os.environ.get("COOKIX_OPEN_BASE_URL", "http://127.0.0.1:8000/v1"),
             model=os.environ.get("COOKIX_OPEN_MODEL", "gpt-oss-20b"),
             entity_text=entity_text,
+            entity_titles=entity_titles,
         )
     if strategy == "llm":
         return LLMEntityLinker(nodes)

@@ -317,3 +317,35 @@ def test_open_linker_includes_disambiguating_text_when_available():
     OpenModelEntityLinker(_NODES, transport=capture, entity_text=text).link(_Q)
     assert "directed by Xawery Zulawski" in captured["prompt"]
     assert "just the digits" in captured["prompt"]
+
+
+def test_entity_titles_recover_what_normalisation_strips():
+    from cookix.eval.datasets import entity_titles, load_2wiki, normalise_entity
+
+    ds = load_2wiki("tests/fixtures/twowiki_sample.json")
+    titles = entity_titles(ds)
+    # The disambiguating parenthetical is the whole point: without it,
+    # "Polish-Russian War (film)" and "Polish-Russian War" are the same string.
+    assert titles["polish russian war film"] == "Polish-Russian War (film)"
+    for key, title in titles.items():
+        assert normalise_entity(title) == key, "title must normalise back to its key"
+
+
+def test_open_linker_shows_titles_but_returns_keys():
+    """The model reads a legible list; the graph still gets its normalised key."""
+    from cookix.eval.linking import OpenModelEntityLinker
+
+    nodes = ["polish russian war film", "polish russian war", "polish cinema"]
+    titles = {"polish russian war film": "Polish-Russian War (film)",
+              "polish russian war": "Polish-Russian War",
+              "polish cinema": "Polish Cinema"}
+    seen = {}
+
+    def capture(payload):
+        seen["prompt"] = payload["messages"][0]["content"]
+        return "1"
+
+    linker = OpenModelEntityLinker(nodes, transport=capture, entity_titles=titles)
+    picked = linker.link("Who directed the film Polish-Russian War?")
+    assert "Polish-Russian War (film)" in seen["prompt"], "titles must be displayed"
+    assert picked in nodes, "but the returned value must be a graph key, not a title"

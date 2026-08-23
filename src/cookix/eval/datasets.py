@@ -464,6 +464,29 @@ def _slug(relation: str) -> str:
     return re.sub(r"\s+", "_", relation.strip().lower())
 
 
+def entity_titles(dataset: RelationalDataset) -> dict[str, str]:
+    """Map each normalised entity key back to its original title.
+
+    Normalisation is lossy in exactly the way that matters for a human or a model
+    reading a candidate list: ``"Polish-Russian War (film)"`` becomes
+    ``"polish russian war film"``, so capitalisation, punctuation and — critically
+    — the disambiguating parenthetical are gone. Two entities that a reader could
+    tell apart at a glance become near-identical strings.
+
+    Keeping the originals lets a linker *display* something legible while still
+    returning the normalised key the graph is built on.
+    """
+    titles: dict[str, str] = {}
+    for ex in dataset.examples:
+        for title, _text in ex.context:
+            key = normalise_entity(title)
+            # Prefer the longest surface form seen: it is the one most likely to
+            # carry the qualifier that distinguishes it.
+            if key and (key not in titles or len(title) > len(titles[key])):
+                titles[key] = title
+    return titles
+
+
 def build_graph(dataset: RelationalDataset):
     """Construct one global CookiX graph from every example's gold triples.
 
@@ -615,7 +638,9 @@ def run_dataset_eval(
     entity_linker = None
     if not oracle_anchor:
         from .linking import make_linker
-        entity_linker = make_linker(linker, nodes, entity_text)
+        entity_linker = make_linker(
+            linker, nodes, entity_text, entity_titles=entity_titles(dataset)
+        )
 
     rows: dict[str, _Acc] = {"bm25": _Acc()}
     if dense_retriever is not None:
