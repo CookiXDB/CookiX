@@ -254,8 +254,12 @@ def main(argv: list[str] | None = None) -> int:
                     help="cap the number of dataset examples (with --dataset)")
     ev.add_argument("--no-oracle", action="store_true",
                     help="with --dataset: link the anchor (no oracle entity-linking)")
-    ev.add_argument("--linker", choices=["surface", "bm25", "llm"], default="surface",
-                    help="with --no-oracle: entity-linking strategy (llm needs an API key)")
+    ev.add_argument("--linker", choices=["surface", "bm25", "open", "llm"],
+                    default="surface",
+                    help="with --no-oracle: entity-linking strategy. 'open' uses a "
+                         "locally served open-weights model over an OpenAI-compatible "
+                         "endpoint (COOKIX_OPEN_BASE_URL / COOKIX_OPEN_MODEL) — no key, "
+                         "no per-call cost; 'llm' is the hosted path and needs an API key")
     ev.add_argument("--dense", action="store_true",
                     help="with --dataset: also score a dense bi-encoder baseline "
                          '(the vector-DB family; needs pip install "cookix[dense]")')

@@ -169,3 +169,15 @@ def test_factory_exposes_the_open_strategy(monkeypatch):
     assert isinstance(linker, OpenModelEntityLinker)
     assert linker._model == "gpt-oss-120b"
     assert linker._base_url == "http://node:9000/v1"
+
+
+def test_cli_accepts_the_open_linker():
+    """The strategy existed in make_linker but not in argparse's choices, so
+    `--linker open` was rejected at the CLI and a whole benchmark stage failed
+    after the model had already loaded."""
+    from cookix.cli import main
+
+    # Returns 2 for the missing --path. The point is that argparse accepted
+    # "open" as a choice at all; before this it exited with an invalid-choice
+    # error after the model had already been loaded by the job.
+    assert main(["eval", "--dataset", "2wiki", "--linker", "open"]) == 2
