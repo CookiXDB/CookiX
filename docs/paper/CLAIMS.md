@@ -90,6 +90,15 @@ says so in its own words rather than leaving a gap a reader will fill in generou
    one model at one size was tried. What *is* established is that this is not
    low-hanging fruit, and that four earlier runs of this same experiment produced
    numbers that were artefacts rather than measurements — see the row above.
+   **Follow-up, also negative:** showing the model original titles
+   (`Polish-Russian War (film)`) instead of normalised keys (`polish russian war
+   film`) gave **48.5%** — no better than the 49.3% with keys. So candidate
+   legibility was not the constraint either. Four hypotheses tested, four refuted:
+   shortlist recall (0.991), instrumentation (3.7% unmatched), positional anchoring
+   (fixed, divergence 0% → 41%), and legibility. The remaining honest reading is
+   that this model chooses worse than lexical matching on this task, and closing
+   the end-to-end gap needs a different idea rather than a better version of this
+   one.
 
 3. **LLM extractor, quantified.** How much of the 0.444 recall ceiling it recovers.
 4. **Neural stalks for the sheaf probe.** The one substantive untried variable in the
