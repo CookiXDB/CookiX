@@ -668,11 +668,15 @@ def run_dataset_eval(
         )
     else:
         acc = (link_hits / len(evaluable)) if evaluable else 0.0
+        # If the linker degraded, say so in the note. A run where the endpoint was
+        # down otherwise reads as a run where the model was unhelpful.
+        health = getattr(entity_linker, "health", None)
+        health_note = f" Linker health: {health()}." if callable(health) else ""
         note = (
             f"End-to-end (non-oracle) setting: the anchor is chosen by the "
             f"'{linker}' entity linker, which recovered the gold head entity "
             f"{acc * 100:.1f}% of the time. CookiX's drop vs the oracle run is the "
-            f"entity-linking cost — the honest open-domain frontier."
+            f"entity-linking cost — the honest open-domain frontier.{health_note}"
         )
     if not dataset.typed_relations:
         note += (

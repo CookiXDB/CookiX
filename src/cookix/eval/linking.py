@@ -190,7 +190,7 @@ class OpenModelEntityLinker:
         base_url: str = "http://127.0.0.1:8000/v1",
         model: str = "gpt-oss-20b",
         shortlist: int = 20,
-        timeout: float = 60.0,
+        timeout: float = 300.0,
         api_key: str = "not-needed",
         transport: object | None = None,
     ) -> None:
@@ -204,6 +204,13 @@ class OpenModelEntityLinker:
         self._api_key = api_key
         # Injectable so the prompt/parse logic is testable without a server.
         self._transport = transport
+        # Failures must be counted, not just absorbed. A silent fallback on every
+        # request makes a broken endpoint look like a working linker with poor
+        # accuracy — which is a wrong conclusion that reads like a finding. See
+        # :attr:`failures` and :meth:`health`.
+        self.calls = 0
+        self.failures = 0
+        self.last_error: str | None = None
 
     # ------------------------------------------------------------------ #
     def _post(self, payload: dict) -> str:
@@ -241,6 +248,7 @@ class OpenModelEntityLinker:
             "primarily ABOUT (its starting point) — copy it exactly, nothing else.\n\n"
             f"Question: {question}\n\nCandidates:\n{numbered}"
         )
+        self.calls += 1
         try:
             raw = self._post({
                 "model": self._model,
@@ -250,11 +258,33 @@ class OpenModelEntityLinker:
                 # runs is not a measurement.
                 "temperature": 0.0,
             })
-        except Exception:  # noqa: BLE001
-            # A dead endpoint must degrade to the surface linker's answer rather
-            # than abort a 2,000-example run partway through.
+        except Exception as exc:  # noqa: BLE001
+            # Degrade rather than abort a 2,000-example run — but record it, so a
+            # run where the endpoint was down cannot be mistaken for a run where
+            # the model was unhelpful.
+            self.failures += 1
+            self.last_error = f"{type(exc).__name__}: {exc}"
             return candidates[0]
         return self._match(raw.strip(), candidates)
+
+    def health(self) -> str:
+        """One line on whether the endpoint actually answered.
+
+        Read this before trusting any accuracy figure from this linker: if every
+        call failed, the accuracy reported is the *surface* linker's, not the
+        model's.
+        """
+        if not self.calls:
+            return "no model calls were made (every question had a single candidate)"
+        rate = self.failures / self.calls
+        verdict = (
+            "UNUSABLE — the reported accuracy is the surface linker's"
+            if rate > 0.5 else
+            "degraded" if self.failures else "ok"
+        )
+        detail = f" · last error: {self.last_error}" if self.last_error else ""
+        return (f"{self.calls} calls, {self.failures} failed "
+                f"({rate:.1%}) — {verdict}{detail}")
 
     def _match(self, raw: str, candidates: list[str]) -> str | None:
         # Open models are chattier than hosted ones, so strip the usual wrappers

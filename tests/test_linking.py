@@ -181,3 +181,42 @@ def test_cli_accepts_the_open_linker():
     # "open" as a choice at all; before this it exited with an invalid-choice
     # error after the model had already been loaded by the job.
     assert main(["eval", "--dataset", "2wiki", "--linker", "open"]) == 2
+
+
+def test_open_linker_counts_failures_instead_of_hiding_them():
+    """A silent fallback turns a dead endpoint into a plausible accuracy figure.
+
+    This is exactly what happened on the first real run: the model was on CPU
+    because torch was built for the wrong CUDA version, every request exceeded
+    the timeout, and the linker returned the surface answer each time. Without
+    accounting, the benchmark would have reported "the open model does not beat
+    exact name matching" — a wrong conclusion indistinguishable from a result.
+    """
+    from cookix.eval.linking import OpenModelEntityLinker
+
+    def dead(payload):
+        raise TimeoutError("timed out")
+
+    linker = OpenModelEntityLinker(_NODES, transport=dead)
+    for _ in range(4):
+        linker.link(_Q)
+    assert linker.calls == 4
+    assert linker.failures == 4
+    assert "UNUSABLE" in linker.health()
+    assert "TimeoutError" in linker.health()
+
+
+def test_open_linker_health_is_clean_when_the_endpoint_answers():
+    from cookix.eval.linking import OpenModelEntityLinker
+
+    linker = OpenModelEntityLinker(_NODES, transport=lambda p: "beta entity")
+    linker.link(_Q)
+    assert linker.failures == 0
+    assert linker.health().endswith("ok")
+
+
+def test_open_linker_timeout_allows_for_a_slow_local_model():
+    """60s is not enough for a 20B model on a cold cache; that was the bug."""
+    from cookix.eval.linking import OpenModelEntityLinker
+
+    assert OpenModelEntityLinker(_NODES)._timeout >= 300.0
