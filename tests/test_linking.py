@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from cookix.eval.datasets import normalise_entity
 from cookix.eval.linking import LLMEntityLinker, SurfaceFormLinker, make_linker
 
@@ -71,3 +73,99 @@ def test_llm_linker_tolerates_numbered_or_noisy_reply():
     linker = LLMEntityLinker(nodes, client=fake)
     assert linker.link("Where is Boraq Airlines headquartered?") \
         == normalise_entity("Boraq Airlines")
+
+
+# --------------------------------------------------------------------------- #
+# Open-model linker. Points at any OpenAI-compatible endpoint (vLLM, llama.cpp,
+# Ollama) so the benchmark it feeds costs nothing per call and pins its weights —
+# a published number that needs a paid third-party endpoint is one nobody can
+# reproduce.
+# --------------------------------------------------------------------------- #
+_NODES = ["polish russian war film", "xawery zulawski", "malgorzata braunek",
+          "war and peace", "russian revolution", "polish cinema", "st georges park"]
+_Q = "Who is the mother of the director of the film Polish-Russian War?"
+
+
+def _linker(reply=None, **kw):
+    from cookix.eval.linking import OpenModelEntityLinker
+
+    transport = (lambda payload: reply) if reply is not None else None
+    return OpenModelEntityLinker(_NODES, transport=transport, **kw)
+
+
+@pytest.mark.parametrize(
+    ("reply", "expected"),
+    [
+        ("xawery zulawski", "xawery zulawski"),                    # exact
+        ('"Xawery Zulawski"', "xawery zulawski"),                  # quoted
+        ("Xawery Zulawski.", "xawery zulawski"),                   # trailing period
+        ("1. Xawery Zulawski\nThat is the director.", "xawery zulawski"),
+        ("3) Malgorzata Braunek", "malgorzata braunek"),            # paren numbering
+        ("St. Georges Park", "st georges park"),                    # entity contains a dot
+        ("Sure! The answer is Polish Cinema.", "polish cinema"),    # prose wrapper
+    ],
+)
+def test_open_model_replies_are_parsed(reply, expected):
+    """Open models are chattier than hosted ones; the parse has to survive it.
+
+    Two of these were regressions. Splitting on "." to trim prose turned
+    "1. Xawery Zulawski" into "1" — matching nothing and silently falling back to
+    the surface linker's answer, which looks like a working linker producing bad
+    accuracy rather than a parsing bug. It also destroyed any entity whose name
+    contains a period.
+    """
+    assert _linker(reply).link(_Q) == expected
+
+
+def test_open_model_degrades_when_the_endpoint_is_down():
+    """A dead server must not abort a 2,000-example run partway through."""
+    from cookix.eval.linking import OpenModelEntityLinker
+
+    def boom(payload):
+        raise OSError("connection refused")
+
+    got = OpenModelEntityLinker(_NODES, transport=boom).link(_Q)
+    assert got is not None, "should fall back to the surface candidate"
+
+
+def test_open_model_requests_are_deterministic():
+    """A linking benchmark that moves between identical runs is not a measurement."""
+    seen = []
+    _linker("xawery zulawski", model="gpt-oss-20b").link(_Q)
+
+    def capture(payload):
+        seen.append(payload)
+        return "xawery zulawski"
+
+    from cookix.eval.linking import OpenModelEntityLinker
+
+    OpenModelEntityLinker(_NODES, transport=capture, model="gpt-oss-20b").link(_Q)
+    assert seen[0]["temperature"] == 0.0
+    assert seen[0]["model"] == "gpt-oss-20b"
+    assert seen[0]["max_tokens"] == 64
+
+
+def test_a_single_candidate_skips_the_model_call():
+    """No point spending a call — or a GPU second — on a sure thing."""
+    from cookix.eval.linking import OpenModelEntityLinker
+
+    calls = []
+
+    def counting(payload):
+        calls.append(payload)
+        return "anything"
+
+    linker = OpenModelEntityLinker(["only one entity"], transport=counting)
+    assert linker.link("something about only one entity") == "only one entity"
+    assert calls == []
+
+
+def test_factory_exposes_the_open_strategy(monkeypatch):
+    from cookix.eval.linking import OpenModelEntityLinker, make_linker
+
+    monkeypatch.setenv("COOKIX_OPEN_MODEL", "gpt-oss-120b")
+    monkeypatch.setenv("COOKIX_OPEN_BASE_URL", "http://node:9000/v1")
+    linker = make_linker("open", _NODES, {})
+    assert isinstance(linker, OpenModelEntityLinker)
+    assert linker._model == "gpt-oss-120b"
+    assert linker._base_url == "http://node:9000/v1"
