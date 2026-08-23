@@ -218,6 +218,11 @@ class OpenModelEntityLinker:
         # than a reply that was never understood. Count those separately.
         self.unmatched = 0
         self.last_unmatched: str | None = None
+        # How often the model's pick differs from the top surface candidate. If
+        # this is ~0 the model is adding nothing — either it genuinely agrees, or
+        # it is anchored to the first item in the list. Identical accuracy to the
+        # surface linker is otherwise indistinguishable from a broken picker.
+        self.diverged = 0
 
     # ------------------------------------------------------------------ #
     def _post(self, payload: dict) -> str:
@@ -272,7 +277,10 @@ class OpenModelEntityLinker:
             self.failures += 1
             self.last_error = f"{type(exc).__name__}: {exc}"
             return candidates[0]
-        return self._match(raw.strip(), candidates)
+        picked = self._match(raw.strip(), candidates)
+        if picked != candidates[0]:
+            self.diverged += 1
+        return picked
 
     def health(self) -> str:
         """One line on whether the endpoint actually answered.
@@ -298,9 +306,17 @@ class OpenModelEntityLinker:
             detail += f" · last error: {self.last_error}"
         if self.last_unmatched:
             detail += f" · last unmatched reply: {self.last_unmatched!r}"
+        div_rate = self.diverged / self.calls
+        agreement = (
+            " · the model NEVER departed from the top surface candidate, so it "
+            "contributed nothing"
+            if self.diverged == 0 else
+            f" · diverged from the top surface candidate {self.diverged} times "
+            f"({div_rate:.1%})"
+        )
         return (f"{self.calls} calls, {self.failures} failed "
                 f"({fail_rate:.1%}), {self.unmatched} unmatched "
-                f"({unmatched_rate:.1%}) — {verdict}{detail}")
+                f"({unmatched_rate:.1%}) — {verdict}{agreement}{detail}")
 
     def _match(self, raw: str, candidates: list[str]) -> str | None:
         # Open models are chattier than hosted ones, so strip the usual wrappers

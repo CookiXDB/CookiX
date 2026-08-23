@@ -214,7 +214,9 @@ def test_open_linker_health_is_clean_when_the_endpoint_answers():
     linker.link(_Q)
     assert linker.failures == 0
     assert linker.unmatched == 0
-    assert linker.health().endswith("ok")
+    # The verdict is "ok"; the divergence note follows it, so match on substring
+    # rather than the end of the line.
+    assert "— ok" in linker.health()
 
 
 def test_open_linker_counts_unmatched_replies_separately():
@@ -241,3 +243,27 @@ def test_open_linker_timeout_allows_for_a_slow_local_model():
     from cookix.eval.linking import OpenModelEntityLinker
 
     assert OpenModelEntityLinker(_NODES)._timeout >= 300.0
+
+
+def test_open_linker_counts_divergence_from_the_top_candidate():
+    """Identical accuracy to the surface linker has two explanations.
+
+    Either the model genuinely agrees with the top lexical match, or it is
+    anchored to the first item it is shown. The accuracy figure cannot tell those
+    apart — a run where the model contributed nothing looks exactly like a run
+    where it agreed. Counting divergence separates them.
+    """
+    from cookix.eval.linking import OpenModelEntityLinker, SurfaceFormLinker
+
+    order = SurfaceFormLinker(_NODES).rank(_Q, 20)
+    top, other = order[0], next(c for c in order if c != order[0])
+
+    echoes = OpenModelEntityLinker(_NODES, transport=lambda p: top)
+    echoes.link(_Q)
+    assert echoes.diverged == 0
+    assert "NEVER departed" in echoes.health()
+
+    picks = OpenModelEntityLinker(_NODES, transport=lambda p: other)
+    picks.link(_Q)
+    assert picks.diverged == 1
+    assert "diverged from the top surface candidate" in picks.health()
