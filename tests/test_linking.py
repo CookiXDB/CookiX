@@ -267,3 +267,53 @@ def test_open_linker_counts_divergence_from_the_top_candidate():
     picks.link(_Q)
     assert picks.diverged == 1
     assert "diverged from the top surface candidate" in picks.health()
+
+
+def test_open_linker_shuffles_candidates_deterministically():
+    """Surface-score order caused positional anchoring: 134 calls, 0 divergences.
+
+    Shuffling breaks the bias, but it has to be reproducible or the benchmark
+    stops being repeatable — so the seed comes from the question via BLAKE2b, not
+    from `hash()`, which is salted per process.
+    """
+    from cookix.eval.linking import OpenModelEntityLinker
+
+    linker = OpenModelEntityLinker(_NODES, transport=lambda p: "1")
+    a = linker._shuffled(_Q, _NODES)
+    b = linker._shuffled(_Q, _NODES)
+    assert a == b, "same question must give the same order"
+    assert sorted(a) == sorted(_NODES), "shuffle must not drop or add candidates"
+    assert linker._shuffled("a different question", _NODES) != a or len(_NODES) < 3
+
+
+def test_open_linker_reads_an_index_reply():
+    """Asking for a number removes the string-matching problem entirely."""
+    from cookix.eval.linking import OpenModelEntityLinker
+
+    linker = OpenModelEntityLinker(_NODES, transport=lambda p: "3")
+    order = linker._shuffled(_Q, linker._surface.rank(_Q, 20))
+    assert linker.link(_Q) == order[2]
+
+    # Out-of-range and non-numeric fall through to name matching.
+    assert OpenModelEntityLinker(_NODES, transport=lambda p: "999").link(_Q) is not None
+    assert OpenModelEntityLinker(
+        _NODES, transport=lambda p: "xawery zulawski"
+    ).link(_Q) == "xawery zulawski"
+
+
+def test_open_linker_includes_disambiguating_text_when_available():
+    """Normalised keys alone are often not distinguishable; snippets fix that."""
+    from cookix.eval.linking import OpenModelEntityLinker
+
+    captured = {}
+
+    def capture(payload):
+        captured["prompt"] = payload["messages"][0]["content"]
+        return "1"
+
+    # Must be an entity the surface ranker actually shortlists for this question,
+    # or its snippet never reaches the prompt.
+    text = {"polish russian war film": "a 2009 Polish film directed by Xawery Zulawski"}
+    OpenModelEntityLinker(_NODES, transport=capture, entity_text=text).link(_Q)
+    assert "directed by Xawery Zulawski" in captured["prompt"]
+    assert "just the digits" in captured["prompt"]

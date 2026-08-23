@@ -194,9 +194,15 @@ class OpenModelEntityLinker:
         timeout: float = 300.0,
         api_key: str = "not-needed",
         transport: object | None = None,
+        entity_text: dict[str, str] | None = None,
     ) -> None:
         nodes = list(nodes)
         self._surface = SurfaceFormLinker(nodes)
+        # Candidate keys are normalised — lowercased, punctuation stripped,
+        # disambiguators lost — so "polish russian war film" and "polish russian
+        # war" are near-indistinguishable as strings. A snippet of each entity's
+        # own text gives the model something to actually choose on.
+        self._entity_text = entity_text or {}
         self._node_set = set(nodes)
         self._base_url = base_url.rstrip("/")
         self._model = model
@@ -253,12 +259,24 @@ class OpenModelEntityLinker:
             return None
         if len(candidates) == 1:
             return candidates[0]
-        numbered = "\n".join(f"{i}. {c}" for i, c in enumerate(candidates))
+        # Present in a stable but non-surface order. A previous run recorded 134
+        # model calls and *zero* departures from candidates[0] — the signature of
+        # positional anchoring rather than agreement — because candidates arrived
+        # in surface-score order and the model read position, not content.
+        shuffled = self._shuffled(question, candidates)
+        lines = []
+        for i, c in enumerate(shuffled, start=1):
+            snippet = " ".join(self._entity_text.get(c, "").split()[:14])
+            lines.append(f"{i}. {c}" + (f" — {snippet}" if snippet else ""))
+        listing = "\n".join(lines)
         prompt = (
-            "A question reasons from a head entity to an answer. From the candidate "
-            "entity names below, return ONLY the single candidate the question is "
-            "primarily ABOUT (its starting point) — copy it exactly, nothing else.\n\n"
-            f"Question: {question}\n\nCandidates:\n{numbered}"
+            "Below is a question and a numbered list of candidate entities.\n"
+            "The question reasons from one head entity towards an answer. Identify "
+            "the head entity: the thing the question starts FROM, not the answer it "
+            "is looking for.\n\n"
+            f"Question: {question}\n\nCandidates:\n{listing}\n\n"
+            "Reply with the NUMBER of the correct candidate and nothing else. "
+            "No explanation, no reasoning, no punctuation — just the digits."
         )
         self.calls += 1
         try:
@@ -277,10 +295,44 @@ class OpenModelEntityLinker:
             self.failures += 1
             self.last_error = f"{type(exc).__name__}: {exc}"
             return candidates[0]
-        picked = self._match(raw.strip(), candidates)
+        picked = self._match_index(raw.strip(), shuffled) or self._match(
+            raw.strip(), shuffled
+        )
         if picked != candidates[0]:
             self.diverged += 1
         return picked
+
+    def _shuffled(self, question: str, candidates: list[str]) -> list[str]:
+        """Deterministic per-question shuffle — same question, same order, always.
+
+        BLAKE2b rather than :func:`hash`, which is salted per process: the order
+        has to be identical across runs or the benchmark is not repeatable.
+        """
+        import hashlib
+        import random as _random
+
+        seed = int.from_bytes(
+            hashlib.blake2b(question.encode(), digest_size=8).digest(), "little"
+        )
+        out = list(candidates)
+        _random.Random(seed).shuffle(out)
+        return out
+
+    def _match_index(self, raw: str, shuffled: list[str]) -> str | None:
+        """Read a 1-based index from the reply, if that is what it contains.
+
+        Asking for a number rather than a name removes the string-matching problem
+        entirely — there is nothing to quote, truncate or mangle.
+        """
+        # Only when the reply *is* a number. A reply like "3) Malgorzata Braunek"
+        # is a numbered name, not an index answer, and reading its digit would
+        # silently pick whatever happens to sit at position 3 — discarding the
+        # name the model actually gave. Name matching handles those.
+        cleaned = raw.strip().strip(".):,'\"").strip()
+        if not cleaned.isdigit():
+            return None
+        idx = int(cleaned)
+        return shuffled[idx - 1] if 1 <= idx <= len(shuffled) else None
 
     def health(self) -> str:
         """One line on whether the endpoint actually answered.
@@ -454,6 +506,7 @@ def make_linker(strategy: str, nodes: Iterable[str], entity_text: dict[str, str]
             nodes,
             base_url=os.environ.get("COOKIX_OPEN_BASE_URL", "http://127.0.0.1:8000/v1"),
             model=os.environ.get("COOKIX_OPEN_MODEL", "gpt-oss-20b"),
+            entity_text=entity_text,
         )
     if strategy == "llm":
         return LLMEntityLinker(nodes)
