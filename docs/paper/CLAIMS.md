@@ -33,8 +33,9 @@ says so in its own words rather than leaving a gap a reader will fill in generou
 | Tempting claim | Why not |
 |---|---|
 | "Beats vector databases" | Too broad for what was measured. One encoder (all-MiniLM-L6-v2), one dataset, 500 examples, **under oracle linking**, and with the ranking asymmetry below. The defensible sentence is the row above: typed traversal beat a dense bi-encoder in that setting. It says nothing about a tuned dense retriever, a reranker, or a vector *database* as a system. |
-| "An LLM linker closes the end-to-end gap" | **Measured and refuted.** `gpt-oss-20b` on a GH200, 453 model calls, 0 failures: link accuracy **57.4%** vs the surface linker's **57.2%**, CookiX **0.369** vs **0.366** — noise. Still below BM25 (0.413) and dense (0.400). `cookix eval --dataset 2wiki --no-oracle --linker open`, job 6104506. |
-| "The candidate shortlist is what caps entity linking" | **Refuted.** Surface-linker recall@20 is **0.991** on the same 453 examples (recall@5 0.980, recall@1 0.572) — the gold anchor is almost always among the candidates. Measured link accuracy of 57.4% leaves **+41.7 points** of headroom, so the picker is the bottleneck, not the candidate set. `cookix eval --linker-recall --path dev.json`. |
+| "An LLM linker closes the end-to-end gap" | **Refuted — it makes things worse.** `gpt-oss-20b` served locally on a GH200, 134 model calls, 0 failures, 3.7% unparsed, diverging from the top lexical candidate 41% of the time (so it *was* choosing): link accuracy **49.3%** against the surface linker's **57.5%**, CookiX **0.358** vs **0.381**. Eight points worse than exact name matching, with the gold anchor present in the shortlist 99.1% of the time. `cookix eval --dataset 2wiki --no-oracle --linker open`, job 6107454. |
+| "…and earlier runs showed the same thing" | No — they showed nothing, and this matters more than the result. Four prior runs produced plausible numbers that were artefacts: `accelerate` missing; the model silently on CPU with every call timing out; no check that the model's reply was ever understood; and candidates presented in surface-score order, which produced **134 calls with zero departures from `candidates[0]`** — positional anchoring, not agreement. Only after shuffling the candidate order did the model make independent choices at all. Any linking number from before job 6107454 should be discarded. |
+| "The candidate shortlist is what caps entity linking" | **Refuted.** Surface-linker recall@20 is **0.991** on 453 examples (recall@5 0.980, recall@1 0.572) — the gold anchor is nearly always among the candidates, so a better candidate generator buys almost nothing. `cookix eval --linker-recall --path dev.json`. |
 | "Beats BM25 end-to-end" | It does not, and the position is now **worse than parity**. On the 500-example 2Wiki subset with the surface linker at 57.2% link accuracy: CookiX **0.366** vs BM25 **0.413** vs dense **0.400** — a loss to both. The earlier 0.378 vs 0.386 (2,000 examples) was parity; do not quote parity as the general result without saying which run produced it. |
 | "Validated end-to-end on HotpotQA or MuSiQue" | Both are **not usable** and must not be cited (HotpotQA 0.944 oracle, MuSiQue 0.996). Neither labels relations, so chains are reconstructed with the gold answer as the final node — measured, the answer is planted by the loader in **100%** of examples for both, against **56%** for 2Wiki's real Wikidata triples. The metric confirms the loader, not retrieval. Their baselines are degenerate for the same reason (BM25 0.224 and 0.045). |
 | "Validated on three datasets" | Three *run*; one is meaningful. Median nodes reachable within 4 hops is **2** on all three, so `hits@10` never ranks ten candidates. What Phase 18 needs is not a third passage-supervision dataset but one more with real relation labels. |
@@ -78,16 +79,18 @@ says so in its own words rather than leaving a gap a reader will fill in generou
    0.366 vs 0.400 end-to-end, on 500 2Wiki examples with all-MiniLM-L6-v2 on CPU. What is
    still open: a **stronger encoder** (MiniLM is the small end), the **full 12,576-example**
    run rather than a subset, and a **reranker**, any of which could move the dense column.
-2. **~~LLM linker, keyed run.~~ Done, and negative.** `gpt-oss-20b` served locally
-   reached 57.4% link accuracy against the surface linker's 57.2% — no improvement.
-   What the run *did* establish is where the problem is not: shortlist recall@20 is
-   0.991, so the right entity is nearly always among the candidates and a better
-   candidate generator would buy nothing. The open question is why a reasoning model
-   picking from 20 candidates containing the answer does no better than taking the
-   top lexical match. Instrumentation for that shipped after the fact (the linker now
-   counts unmatched replies separately from failed calls, since both silently return
-   the surface answer); the first run reported "0 failed — ok" while measuring
-   something that may not have been the model's judgement at all.
+2. **~~LLM linker.~~ Done, and negative — the model is *worse* than lexical matching.**
+   `gpt-oss-20b` reached **49.3%** link accuracy against the surface linker's
+   **57.5%** (CookiX 0.358 vs 0.381), diverging from the top lexical candidate 41% of
+   the time, so it was genuinely choosing. With the gold anchor in the shortlist 99.1%
+   of the time, it had every opportunity and still degraded the result.
+   What is *not* established: that no prompt or model could do better. The reply
+   format is still not fully obeyed (3.7% of replies leak reasoning instead of
+   answering), the candidate keys are normalised so disambiguators are lost, and only
+   one model at one size was tried. What *is* established is that this is not
+   low-hanging fruit, and that four earlier runs of this same experiment produced
+   numbers that were artefacts rather than measurements — see the row above.
+
 3. **LLM extractor, quantified.** How much of the 0.444 recall ceiling it recovers.
 4. **Neural stalks for the sheaf probe.** The one substantive untried variable in the
    negative result; the harness takes them as a drop-in.
