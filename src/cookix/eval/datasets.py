@@ -540,6 +540,11 @@ class DatasetScore:
     n: int
     overall: dict[str, float]
     by_type: dict[str, dict[str, float]] = field(default_factory=dict)
+    # 95% percentile-bootstrap CI of hits@k over examples: (low, high).
+    ci: tuple[float, float] | None = None
+    # Non-oracle only: hits@k split by whether the linker's top anchor was the
+    # gold head entity. {"link_correct": (n, hits@k), "link_wrong": (n, hits@k)}.
+    link_split: dict[str, tuple[int, float]] = field(default_factory=dict)
 
 
 @dataclass
@@ -551,6 +556,28 @@ class DatasetReport:
     type_counts: dict[str, int]
     scores: list[DatasetScore]
     note: str = ""
+    linker: str = ""
+    link_accuracy: float | None = None
+    bootstrap: dict[str, int] = field(default_factory=dict)
+
+
+def bootstrap_ci(
+    values: list[float], n_boot: int = 10_000, seed: int = 0, alpha: float = 0.05,
+) -> tuple[float, float]:
+    """Percentile-bootstrap ``1 - alpha`` CI of the mean of ``values``.
+
+    Resamples examples with replacement ``n_boot`` times from a seeded generator,
+    so the interval is reproducible. Empty input gives ``(0.0, 0.0)``.
+    """
+    if not values:
+        return (0.0, 0.0)
+    arr = np.asarray(values, dtype=float)
+    rng = np.random.default_rng(seed)
+    means = np.empty(n_boot)
+    for i in range(n_boot):  # chunk-free loop keeps memory flat on 12k examples
+        means[i] = arr[rng.integers(0, arr.size, arr.size)].mean()
+    lo, hi = np.quantile(means, [alpha / 2, 1 - alpha / 2])
+    return (float(lo), float(hi))
 
 
 def _answer_key(ex: RelExample) -> str:
@@ -608,6 +635,8 @@ def run_dataset_eval(
     dense_encoder: object | None = None,
     dense_model: str = "sentence-transformers/all-MiniLM-L6-v2",
     dense_device: str | None = None,
+    n_boot: int = 10_000,
+    boot_seed: int = 0,
 ) -> DatasetReport:
     """Score CookiX traversal vs BM25 on multi-hop answer-entity retrieval.
 
@@ -616,6 +645,12 @@ def run_dataset_eval(
     measure whether the gold answer entity appears in the top-``k`` (hits/MRR),
     and for CookiX additionally whether the recovered path's relation sequence
     matches the gold chain (``path_match`` — something BM25 cannot score).
+
+    Every row carries a seeded 95% bootstrap CI of hits@k (``n_boot`` resamples,
+    ``boot_seed``; ``n_boot=0`` skips it). Non-oracle rows also report hits@k split
+    by whether the linker's top anchor was correct. A ``multi-anchor-<k>`` linker
+    traverses from each of its anchors and fuses the results
+    (:func:`~cookix.eval.linking.fuse_traversals`).
     """
     db, entity_text = build_graph(dataset)
     nodes = set(entity_text) | {
@@ -636,11 +671,16 @@ def run_dataset_eval(
         )
 
     entity_linker = None
+    fuse = None
     if not oracle_anchor:
-        from .linking import make_linker
+        from .linking import build_adjacency, fuse_traversals, make_linker
+        adjacency = build_adjacency(dataset) if linker.startswith("graph-rerank") else None
         entity_linker = make_linker(
-            linker, nodes, entity_text, entity_titles=entity_titles(dataset)
+            linker, nodes, entity_text, entity_titles=entity_titles(dataset),
+            adjacency=adjacency,
         )
+        if hasattr(entity_linker, "anchors"):
+            fuse = fuse_traversals
 
     rows: dict[str, _Acc] = {"bm25": _Acc()}
     if dense_retriever is not None:
@@ -652,36 +692,52 @@ def run_dataset_eval(
     for ex in evaluable:
         gold = _answer_key(ex)
         gold_anchor = normalise_entity(ex.anchor) if ex.anchor else None
+        link_ok: bool | None = None
         if oracle_anchor:
             anchor = gold_anchor
         else:
             anchor = entity_linker.link(ex.question)
-            if anchor == gold_anchor:
+            link_ok = anchor == gold_anchor
+            if link_ok:
                 link_hits += 1
 
         bm = bm25.retrieve_ids(ex.question, k)
-        rows["bm25"].add(ex, _hit(bm, gold, k), _mrr(bm, gold), path_match=None)
+        rows["bm25"].add(ex, _hit(bm, gold, k), _mrr(bm, gold), path_match=None,
+                         link_ok=link_ok)
 
         if dense_retriever is not None:
             dn = dense_retriever.retrieve_ids(ex.question, k)
-            rows["dense"].add(ex, _hit(dn, gold, k), _mrr(dn, gold), path_match=None)
+            rows["dense"].add(ex, _hit(dn, gold, k), _mrr(dn, gold), path_match=None,
+                              link_ok=link_ok)
 
         for m in modes:
-            results = (
-                db.query(anchor=anchor, k=k, mode=m, max_hops=max_hops)
-                if anchor is not None else []
-            )
-            ranked = [Retrieved(r.object_id, -r.score) for r in results]
+            if fuse is not None:
+                fused = fuse(
+                    [(w, db.query(anchor=a, k=k, mode=m, max_hops=max_hops))
+                     for a, w in entity_linker.anchors(ex.question)],
+                    k,
+                )
+                results = [r for _, r in fused]
+                ranked = [Retrieved(r.object_id, -s) for s, r in fused]
+            else:
+                results = (
+                    db.query(anchor=anchor, k=k, mode=m, max_hops=max_hops)
+                    if anchor is not None else []
+                )
+                ranked = [Retrieved(r.object_id, -r.score) for r in results]
             # Only meaningful where the gold chain has real relation labels.
             pm = (
                 _path_match(results, gold, ex.gold_relations)
                 if dataset.typed_relations else None
             )
-            rows[f"cookix-{m}"].add(ex, _hit(ranked, gold, k), _mrr(ranked, gold), pm)
+            rows[f"cookix-{m}"].add(ex, _hit(ranked, gold, k), _mrr(ranked, gold), pm,
+                                    link_ok=link_ok)
 
     scores = [
         DatasetScore(name=name, n=len(evaluable),
-                     overall=acc.means(), by_type=acc.by_type())
+                     overall=acc.means(), by_type=acc.by_type(),
+                     ci=bootstrap_ci(acc.hits, n_boot, boot_seed) if n_boot else None,
+                     link_split=acc.link_split())
         for name, acc in rows.items()
     ]
     if oracle_anchor:
@@ -725,6 +781,10 @@ def run_dataset_eval(
         type_counts=dataset.type_counts(),
         scores=scores,
         note=note,
+        linker="oracle" if oracle_anchor else linker,
+        link_accuracy=None if oracle_anchor else (
+            link_hits / len(evaluable) if evaluable else 0.0),
+        bootstrap={"n_boot": n_boot, "seed": boot_seed} if n_boot else {},
     )
 
 
@@ -761,8 +821,17 @@ class _Acc:
     _counts: dict[str, int] = field(default_factory=dict)
     _by_type: dict[str, dict[str, float]] = field(default_factory=dict)
     _type_n: dict[str, int] = field(default_factory=dict)
+    hits: list[float] = field(default_factory=list)
+    _split: dict[str, list[float]] = field(default_factory=dict)
 
-    def add(self, ex: RelExample, hit: float, mrr: float, path_match: float | None) -> None:
+    def add(
+        self, ex: RelExample, hit: float, mrr: float, path_match: float | None,
+        link_ok: bool | None = None,
+    ) -> None:
+        self.hits.append(hit)
+        if link_ok is not None:
+            key = "link_correct" if link_ok else "link_wrong"
+            self._split.setdefault(key, []).append(hit)
         self._bump("hits@k", hit)
         self._bump("mrr", mrr)
         if path_match is not None:
@@ -778,6 +847,9 @@ class _Acc:
 
     def means(self) -> dict[str, float]:
         return {k: self._sums[k] / self._counts[k] for k in self._sums if self._counts[k]}
+
+    def link_split(self) -> dict[str, tuple[int, float]]:
+        return {k: (len(v), sum(v) / len(v)) for k, v in self._split.items() if v}
 
     def by_type(self) -> dict[str, dict[str, float]]:
         return {
@@ -806,6 +878,23 @@ def to_markdown_dataset(report: DatasetReport) -> str:
             v = s.overall.get(m)
             cells.append(f"{v:.3f}" if v is not None else "n/a")
         lines.append("| " + " | ".join(cells) + " |")
+    if any(s.ci for s in report.scores):
+        b = report.bootstrap
+        lines += ["", f"hits@k 95% bootstrap CI ({b.get('n_boot')} resamples, "
+                      f"seed {b.get('seed')}):", "",
+                  "| retriever | hits@k | 95% CI |", "|---|---|---|"]
+        for s in report.scores:
+            if s.ci:
+                lines.append(f"| {s.name} | {s.overall.get('hits@k', 0.0):.3f} | "
+                             f"[{s.ci[0]:.3f}, {s.ci[1]:.3f}] |")
+    if any(s.link_split for s in report.scores):
+        lines += ["", "hits@k split by whether the top anchor was the gold head entity:",
+                  "", "| retriever | link correct (n) | hits@k | link wrong (n) | hits@k |",
+                  "|---|---|---|---|---|"]
+        for s in report.scores:
+            c = s.link_split.get("link_correct", (0, 0.0))
+            w = s.link_split.get("link_wrong", (0, 0.0))
+            lines.append(f"| {s.name} | {c[0]} | {c[1]:.3f} | {w[0]} | {w[1]:.3f} |")
     lines.append("")
     lines.append(f"_{report.note}_")
     return "\n".join(lines)
