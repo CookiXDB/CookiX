@@ -43,13 +43,11 @@ multi-tenant service.
   limit — convenient for the demo UI, unsafe to expose directly. Always set an
   API key and a rate limit (or front it with a reverse proxy) for any networked
   deployment.
-- **Body-size check uses `Content-Length`.** A chunked request without that
-  header bypasses the middleware cap; set a body limit at your reverse
-  proxy/ingress as defence in depth.
 - **Rate limiting is per-process and in-memory.** It does not coordinate across
   replicas; multi-node rate limiting is out of scope for the single-node v1.0.
-- **`/metrics` and `/api/info` are unauthenticated** (object counts, version,
-  relation vocabulary). Disable metrics with `COOKIX_METRICS=0` if that matters,
+- **`/metrics` and `/api/info` are unauthenticated by default** (object counts,
+  version, relation vocabulary). Set `COOKIX_METRICS_AUTH=1` to require the same
+  credentials as the rest of the API, disable metrics with `COOKIX_METRICS=0`,
   or restrict them at the proxy.
 - **On-disk format uses `pickle`.** Snapshots and the write-ahead log are local,
   trusted files written by CookiX itself — never a deserialization surface for
