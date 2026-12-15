@@ -51,14 +51,14 @@ echo "=============================================================="
 # ---- stage 1: the long soak ------------------------------------------------- #
 echo "--- stage 1: sustained load (leak watch) ---"
 python -m cookix loadtest --objects "$SOAK_OBJECTS" --workers "$SOAK_WORKERS" \
-    --duration "$SOAK_SECONDS" --port 8931 > "$RESULTS/soak-long.md" 2>&1 \
+    --duration "$SOAK_SECONDS" --port 18931 > "$RESULTS/soak-long.md" 2>&1 \
     && tail -20 "$RESULTS/soak-long.md" \
     || { echo "  STAGE 1 FAILED"; tail -20 "$RESULTS/soak-long.md"; }
 
 # ---- stage 2: the memory-heavy case ---------------------------------------- #
 echo "--- stage 2: ${BIG_OBJECTS} objects under load ---"
 python -m cookix loadtest --objects "$BIG_OBJECTS" --workers 8 \
-    --duration 300 --port 8932 > "$RESULTS/soak-1m.md" 2>&1 \
+    --duration 300 --port 18932 > "$RESULTS/soak-1m.md" 2>&1 \
     && tail -20 "$RESULTS/soak-1m.md" \
     || { echo "  STAGE 2 FAILED"; tail -20 "$RESULTS/soak-1m.md"; }
 
