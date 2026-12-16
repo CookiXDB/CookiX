@@ -19,11 +19,21 @@ and :class:`Intent` for query parsing.
 
 from __future__ import annotations
 
+import json
+import logging
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from typing import Protocol
 
 from .. import relations
+
+logger = logging.getLogger(__name__)
+
+# Bounds on what an LLM reply may contribute. Replies are untrusted input.
+MAX_REPLY_BYTES = 64 * 1024
+MAX_TRIPLES = 256
+MAX_ENTITY_LEN = 256
 
 
 @dataclass
@@ -147,6 +157,55 @@ class RuleBasedExtractor:
         return intent
 
 
+def _valid_entity(value: object) -> bool:
+    """A subject/object must be a non-blank, bounded string with no control chars."""
+    if not isinstance(value, str) or not value.strip() or len(value) > MAX_ENTITY_LEN:
+        return False
+    return not any(unicodedata.category(ch) == "Cc" for ch in value)
+
+
+def parse_llm_triples(raw: str) -> list[Triple]:
+    """Parse and validate an LLM reply into triples; never raises on bad input.
+
+    Oversized replies yield nothing. Invalid triples are dropped and the count
+    is logged. At most ``MAX_TRIPLES`` valid triples are kept.
+    """
+    if not isinstance(raw, str):
+        return []
+    if len(raw.encode("utf-8", errors="replace")) > MAX_REPLY_BYTES:
+        logger.warning("LLM extraction reply exceeds %d bytes; ignored", MAX_REPLY_BYTES)
+        return []
+    match = re.search(r"\[.*\]", raw, re.DOTALL)
+    if not match:
+        return []
+    try:
+        items = json.loads(match.group(0))
+    except ValueError:
+        logger.warning("LLM extraction reply is not valid JSON; ignored")
+        return []
+    if not isinstance(items, list):
+        return []
+    triples: list[Triple] = []
+    dropped = 0
+    for t in items:
+        if (
+            not isinstance(t, dict)
+            or not isinstance(t.get("relation"), str)
+            or not relations.is_registered(t["relation"])
+        ):
+            continue  # off-vocabulary relations are filtered as before, not counted
+        if not (_valid_entity(t.get("subject")) and _valid_entity(t.get("object"))):
+            dropped += 1
+            continue
+        if len(triples) >= MAX_TRIPLES:
+            dropped += 1
+            continue
+        triples.append(Triple(subject=t["subject"], relation=t["relation"], object=t["object"]))
+    if dropped:
+        logger.warning("LLM extraction dropped %d invalid or excess triple(s)", dropped)
+    return triples
+
+
 class LLMExtractor:
     """LLM-backed extractor using the Anthropic API.
 
@@ -169,7 +228,7 @@ class LLMExtractor:
     def _vocabulary_prompt(self) -> str:
         return ", ".join(relations.vocabulary())
 
-    def extract(self, text: str) -> list[Triple]:  # pragma: no cover - needs network
+    def extract(self, text: str) -> list[Triple]:
         prompt = (
             "Extract typed relational triples from the text. Use ONLY these "
             f"relation types: {self._vocabulary_prompt()}. Return a JSON array of "
@@ -180,17 +239,9 @@ class LLMExtractor:
             max_tokens=1024,
             messages=[{"role": "user", "content": prompt}],
         )
-        import json
-
-        raw = message.content[0].text  # type: ignore[union-attr]
-        match = re.search(r"\[.*\]", raw, re.DOTALL)
-        if not match:
-            return []
-        return [
-            Triple(subject=t["subject"], relation=t["relation"], object=t["object"])
-            for t in json.loads(match.group(0))
-            if relations.is_registered(t.get("relation", ""))
-        ]
+        blocks = getattr(message, "content", None) or []
+        raw = getattr(blocks[0], "text", "") if blocks else ""
+        return parse_llm_triples(raw)
 
     def parse_intent(self, query: str, known_ids: list[str]) -> Intent:  # pragma: no cover
         # For structured anchor/target resolution we reuse the rule-based matcher
