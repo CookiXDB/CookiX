@@ -11,6 +11,7 @@ Run with ``cookix serve`` (see :mod:`cookix.cli`).
 
 from __future__ import annotations
 
+import hashlib
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -33,6 +34,73 @@ from .tracing import get_tracer
 _LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 
 _STATIC_DIR = Path(__file__).parent / "static"
+
+
+class _BodyLimitMiddleware:
+    """Cap the request body by the bytes actually received, not by a header.
+
+    ``Content-Length`` is only a hint (and absent on chunked uploads), so the cap
+    is enforced on the streamed byte count; a declared oversize length is still
+    rejected up front without reading anything.
+    """
+
+    def __init__(self, app: Any, max_bytes: int, on_reject: Callable[[str], None]) -> None:
+        self.app = app
+        self.max_bytes = max_bytes
+        self.on_reject = on_reject
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        started = False
+        cut_off = False
+
+        async def _send(message: Any) -> None:
+            nonlocal started
+            if cut_off:  # we already answered 413; discard whatever the app says next
+                return
+            if message["type"] == "http.response.start":
+                started = True
+            await send(message)
+
+        async def _reject() -> None:
+            nonlocal started
+            self.on_reject(scope.get("path", ""))
+            body = b"request body too large"
+            started = True
+            await send({"type": "http.response.start", "status": 413, "headers": [
+                (b"content-type", b"text/plain; charset=utf-8"),
+                (b"content-length", str(len(body)).encode()),
+                (b"connection", b"close"),
+            ]})
+            await send({"type": "http.response.body", "body": body})
+
+        declared = dict(scope.get("headers") or []).get(b"content-length", b"")
+        if declared.isdigit() and int(declared) > self.max_bytes:
+            await _reject()
+            return
+
+        seen = 0
+
+        async def _receive() -> Any:
+            nonlocal seen, cut_off
+            if cut_off:
+                return {"type": "http.disconnect"}
+            message = await receive()
+            if message["type"] == "http.request":
+                seen += len(message.get("body", b""))
+                if seen > self.max_bytes:
+                    # The framework turns exceptions raised while reading the body
+                    # into a 400, so answer here and tell the app the client is gone.
+                    if not started:
+                        await _reject()
+                    cut_off = True
+                    return {"type": "http.disconnect"}
+            return message
+
+        await self.app(scope, _receive, _send)
 
 
 def _serialize_graph(db: Database) -> dict[str, Any]:
@@ -183,21 +251,22 @@ def create_app(
         return _db_for(_provided_key(authorization, x_api_key))
 
     def _client(request: Request) -> str:
+        """Identity for rate limiting.
+
+        A presented key only earns its own bucket once it validates; anything
+        else (no key, a wrong key, auth off) is limited per client IP, so
+        rotating made-up keys cannot mint fresh budgets. The bucket name is a
+        digest, so the access log never carries part of a real key.
+        """
         key = extract_key(request.headers)
-        if key:
-            return f"key:{key[:8]}"
+        if key and cfg.auth_enabled and cfg.role_for(key) is not None:
+            return "key:" + hashlib.sha256(key.encode()).hexdigest()[:16]
         return request.client.host if request.client else "unknown"
 
     @app.middleware("http")
     async def _ops_middleware(request: Request, call_next):
         start = time.perf_counter()
         client = _client(request)
-
-        # Body-size cap (reject before reading the payload).
-        clen = request.headers.get("content-length")
-        if clen and clen.isdigit() and int(clen) > cfg.max_body_bytes:
-            metrics.observe(request.url.path, 413, 0.0)
-            return PlainTextResponse("request body too large", status_code=413)
 
         # Rate limit.
         allowed, retry = limiter.check(client)
@@ -216,6 +285,13 @@ def create_app(
             metrics.observe(request.url.path, response.status_code, elapsed)
         log_request(request.method, request.url.path, response.status_code, elapsed, client)
         return response
+
+    # Outermost, so an oversized body is cut off before anything else sees it.
+    app.add_middleware(
+        _BodyLimitMiddleware,
+        max_bytes=cfg.max_body_bytes,
+        on_reject=lambda path: metrics.observe(path, 413, 0.0),
+    )
 
     def _provided_key(authorization: str | None, x_api_key: str | None) -> str | None:
         if authorization and authorization.lower().startswith("bearer "):
@@ -249,8 +325,25 @@ def create_app(
 
     read_auth = [Depends(require("read"))]
     write_auth = [Depends(require("write"))]
+    # Off by default (backward compatible); COOKIX_METRICS_AUTH=1 gates the two
+    # endpoints that reveal object counts and the relation vocabulary.
+    info_auth = read_auth if cfg.metrics_auth else []
 
-    @app.get("/api/info")
+    def _bounded_k_hops(payload: dict, default_k: int = 5) -> tuple[int, int | None]:
+        """Clamp ``k`` / ``max_hops`` to the configured ceilings (422 if not integers)."""
+        try:
+            k = max(1, min(int(payload.get("k", default_k)), cfg.max_k))
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=422, detail="k must be an integer") from None
+        max_hops = payload.get("max_hops")
+        if max_hops is not None:
+            try:
+                max_hops = max(1, min(int(max_hops), cfg.max_hops_limit))
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=422, detail="max_hops must be an integer") from None
+        return k, max_hops
+
+    @app.get("/api/info", dependencies=info_auth)
     def info() -> dict[str, Any]:
         from .. import relations
         from ..client import API_VERSION
@@ -278,7 +371,7 @@ def create_app(
             raise HTTPException(status_code=503, detail="database not ready") from None
         return {"status": "ready", "objects": n}
 
-    @app.get("/metrics")
+    @app.get("/metrics", dependencies=info_auth)
     def metrics_endpoint() -> Any:
         if not cfg.enable_metrics:
             raise HTTPException(status_code=404, detail="metrics disabled")
@@ -314,6 +407,20 @@ def create_app(
         if anchor is None:
             return {"error": "anchor is required"}
 
+        k, max_hops = _bounded_k_hops(payload)
+        if relation_chain is not None:
+            if not isinstance(relation_chain, list) or not all(
+                isinstance(r, str) for r in relation_chain
+            ):
+                raise HTTPException(
+                    status_code=422, detail="relation_chain must be a list of strings"
+                )
+            if len(relation_chain) > cfg.max_hops_limit:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"relation_chain longer than the {cfg.max_hops_limit}-hop limit",
+                )
+
         if relation_chain:
             chain = list(relation_chain)
             path = []
@@ -321,7 +428,7 @@ def create_app(
             for r in chain:
                 path.append({"source": cur, "relation": r, "target": "?"})
         else:
-            results = rdb.query(anchor=anchor, target=target, mode="graph")
+            results = rdb.query(anchor=anchor, target=target, mode="graph", k=k, max_hops=max_hops)
             if not results:
                 return {"anchor": anchor, "target": target, "path": [], "steps": [],
                         "residual": None, "error": "no path found"}
@@ -370,16 +477,7 @@ def create_app(
               rdb: Database = Depends(tenant_db_dep)) -> dict[str, Any]:
         # Clamp resource-bounding parameters so one request cannot ask the engine
         # to do unbounded work.
-        try:
-            k = max(1, min(int(payload.get("k", 5)), cfg.max_k))
-        except (TypeError, ValueError):
-            raise HTTPException(status_code=422, detail="k must be an integer") from None
-        max_hops = payload.get("max_hops")
-        if max_hops is not None:
-            try:
-                max_hops = max(1, min(int(max_hops), cfg.max_hops_limit))
-            except (TypeError, ValueError):
-                raise HTTPException(status_code=422, detail="max_hops must be an integer") from None
+        k, max_hops = _bounded_k_hops(payload)
         with tracer.span("cookix.query", mode=str(payload.get("mode", "reasoning")),
                          k=k, has_anchor=bool(payload.get("anchor"))) as sp:
             results = rdb.query(

@@ -263,3 +263,140 @@ def test_a_traced_span_propagates_the_exception_it_records():
             raise ValueError("boom")
     assert fake.span_obj.attrs == {"k": 1}
     assert len(fake.span_obj.recorded) == 1
+
+
+# --------------------------------------------------------------------------- #
+# Hardening: streamed body cap, rate-limit keying, trace clamps, metrics auth
+# --------------------------------------------------------------------------- #
+def _chunks(total: int, size: int = 64):
+    """A request body with no Content-Length (sent chunked)."""
+    sent = 0
+    while sent < total:
+        n = min(size, total - sent)
+        yield b" " * n
+        sent += n
+
+
+def test_chunked_body_over_cap_is_rejected_with_413():
+    client = TestClient(create_app(umbrella_db(), ServerConfig(max_body_bytes=100)))
+    r = client.post(
+        "/api/query",
+        content=_chunks(5000),
+        headers={"Content-Type": "application/json"},
+    )
+    assert r.status_code == 413
+
+
+def test_chunked_body_under_cap_still_works():
+    client = TestClient(create_app(umbrella_db(), ServerConfig(max_body_bytes=10_000)))
+
+    def body():
+        yield b'{"anchor": "umbrella",'
+        yield b' "mode": "graph"}'
+
+    r = client.post("/api/query", content=body(), headers={"Content-Type": "application/json"})
+    assert r.status_code == 200
+
+
+def test_rotating_fake_keys_share_the_per_ip_rate_limit():
+    cfg = ServerConfig(api_key="s3cret", rate_limit_rpm=3)
+    client = TestClient(create_app(umbrella_db(), cfg))
+    codes = [
+        client.get("/healthz", headers={"X-API-Key": f"{i:04d}-fake-key"}).status_code
+        for i in range(6)
+    ]
+    assert 429 in codes
+
+
+def test_rate_limit_without_auth_ignores_presented_keys():
+    client = TestClient(create_app(umbrella_db(), ServerConfig(rate_limit_rpm=3)))
+    codes = [
+        client.get("/healthz", headers={"X-API-Key": f"{i}-anything"}).status_code
+        for i in range(6)
+    ]
+    assert 429 in codes
+
+
+def test_valid_keys_get_their_own_rate_budget():
+    cfg = ServerConfig(api_keys={"key-aaaa-one": "read", "key-bbbb-two": "read"}, rate_limit_rpm=2)
+    client = TestClient(create_app(umbrella_db(), cfg))
+    a = [client.get("/healthz", headers={"X-API-Key": "key-aaaa-one"}).status_code for _ in range(3)]
+    assert a[-1] == 429
+    # A different valid key is a different client, so it still has budget.
+    assert client.get("/healthz", headers={"X-API-Key": "key-bbbb-two"}).status_code == 200
+
+
+def test_sheaf_trace_rejects_oversized_relation_chain():
+    client = TestClient(create_app(umbrella_db(), ServerConfig(max_hops_limit=4)))
+    r = client.post(
+        "/api/sheaf/trace",
+        json={"anchor": "umbrella", "relation_chain": ["prevents"] * 5000},
+    )
+    assert r.status_code == 422
+
+
+def test_sheaf_trace_accepts_chain_within_limit():
+    client = TestClient(create_app(umbrella_db(), ServerConfig(max_hops_limit=4)))
+    r = client.post(
+        "/api/sheaf/trace",
+        json={"anchor": "umbrella", "relation_chain": ["prevents"] * 2},
+    )
+    assert r.status_code == 200
+
+
+def test_sheaf_trace_rejects_malformed_chain_and_params():
+    client = TestClient(create_app(umbrella_db()))
+    assert client.post(
+        "/api/sheaf/trace", json={"anchor": "umbrella", "relation_chain": "prevents"}
+    ).status_code == 422
+    assert client.post(
+        "/api/sheaf/trace", json={"anchor": "umbrella", "relation_chain": [1, 2]}
+    ).status_code == 422
+    assert client.post(
+        "/api/sheaf/trace", json={"anchor": "umbrella", "k": "lots"}
+    ).status_code == 422
+
+
+def test_sheaf_trace_clamps_k_and_max_hops(monkeypatch):
+    db = umbrella_db()
+    seen: dict = {}
+    real = db.query
+
+    def spy(*a, **kw):
+        seen.update(kw)
+        return real(*a, **kw)
+
+    monkeypatch.setattr(db, "query", spy)
+    cfg = ServerConfig(max_k=3, max_hops_limit=2)
+    client = TestClient(create_app(db, cfg))
+    r = client.post(
+        "/api/sheaf/trace",
+        json={"anchor": "umbrella", "target": "dry", "k": 10**9, "max_hops": 10**9},
+    )
+    assert r.status_code == 200
+    assert seen["k"] <= 3 and seen["max_hops"] <= 2
+
+
+def test_metrics_and_info_open_by_default_even_with_auth():
+    client = TestClient(create_app(umbrella_db(), ServerConfig(api_key="s3cret")))
+    assert client.get("/metrics").status_code == 200
+    assert client.get("/api/info").status_code == 200
+
+
+def test_metrics_auth_protects_metrics_and_info():
+    cfg = ServerConfig(api_key="s3cret", metrics_auth=True)
+    client = TestClient(create_app(umbrella_db(), cfg))
+    assert client.get("/metrics").status_code == 401
+    assert client.get("/api/info").status_code == 401
+    h = {"Authorization": "Bearer s3cret"}
+    assert client.get("/metrics", headers=h).status_code == 200
+    assert client.get("/api/info", headers=h).status_code == 200
+    # Probes stay open for orchestrators.
+    assert client.get("/healthz").status_code == 200
+
+
+def test_metrics_auth_env_var(monkeypatch):
+    monkeypatch.delenv("COOKIX_METRICS_AUTH", raising=False)
+    assert ServerConfig.from_env().metrics_auth is False
+    monkeypatch.setenv("COOKIX_METRICS_AUTH", "1")
+    assert ServerConfig.from_env().metrics_auth is True

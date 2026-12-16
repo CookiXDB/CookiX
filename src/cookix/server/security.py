@@ -51,6 +51,7 @@ class ServerConfig:
     max_hops_limit: int = 8          # upper bound on traversal depth
     read_only: bool = False          # reject mutations
     enable_metrics: bool = True
+    metrics_auth: bool = False       # require auth on /metrics and /api/info
     redis_url: str | None = None     # share rate-limit counts across processes
     otel_endpoint: str | None = None  # OTLP/HTTP traces endpoint; off when unset
     allow_insecure: bool = False     # permit binding a public iface without auth
@@ -95,6 +96,8 @@ class ServerConfig:
             max_hops_limit=_int("COOKIX_MAX_HOPS", 8),
             read_only=os.environ.get("COOKIX_READ_ONLY", "").lower() in ("1", "true", "yes"),
             enable_metrics=os.environ.get("COOKIX_METRICS", "1").lower() not in ("0", "false"),
+            metrics_auth=os.environ.get("COOKIX_METRICS_AUTH", "").lower()
+            in ("1", "true", "yes"),
             allow_insecure=os.environ.get("COOKIX_ALLOW_INSECURE", "").lower()
             in ("1", "true", "yes"),
         )
