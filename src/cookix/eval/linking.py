@@ -95,6 +95,162 @@ class SurfaceFormLinker:
         """Top-``k`` candidate entity keys for the question (best first)."""
         return [n for _, n in self._scored(question)[:k]]
 
+    def rank_scored(self, question: str, k: int = 20) -> list[tuple[str, float]]:
+        """Top-``k`` ``(entity, surface score)`` pairs, best first."""
+        return [(n, s) for s, n in self._scored(question)[:k]]
+
+    def idf(self, token: str) -> float:
+        return self._idf.get(token, 1.0)
+
+
+# --------------------------------------------------------------------------- #
+# Anchor-selection arms (pre-registered in docs/experiments/anchor-selection.md)
+# --------------------------------------------------------------------------- #
+# Function words carry no evidence about which entity the question is about.
+_STOPWORDS = frozenset(
+    "a an and are as at be by did do does for from had has have he her his how "
+    "in is it its of on or she that the their there they this to was were what "
+    "when where which who whom whose why will with".split()
+)
+
+
+class MultiAnchorLinker:
+    """Keep the top-``k`` surface candidates as weighted anchors.
+
+    ``link`` still returns the top surface candidate (so link accuracy equals the
+    surface linker's); ``anchors`` returns up to ``k`` ``(entity, weight)`` pairs
+    where ``weight`` is the surface score divided by the top score, so the best
+    candidate weighs 1.0. The evaluator traverses from each anchor and fuses the
+    results with :func:`fuse_traversals`. With ``k=1`` this is exactly the
+    surface linker.
+    """
+
+    def __init__(self, nodes: Iterable[str], k: int = 3) -> None:
+        if k < 1:
+            raise ValueError("k must be >= 1")
+        self.k = k
+        self.name = f"multi-anchor-{k}"
+        self._surface = SurfaceFormLinker(nodes)
+
+    def link(self, question: str) -> str | None:
+        return self._surface.link(question)
+
+    def anchors(self, question: str) -> list[tuple[str, float]]:
+        ranked = self._surface.rank_scored(question, self.k)
+        if not ranked:
+            return []
+        top = ranked[0][1]
+        return [(n, (s / top) if top > 0 else 1.0) for n, s in ranked]
+
+
+def path_score(distance: float) -> float:
+    """Map a traversal distance (lower is better, >= 0) to (0, 1]."""
+    return 1.0 / (1.0 + max(distance, 0.0))
+
+
+def fuse_traversals(anchor_results, k: int) -> list[tuple[float, object]]:
+    """Fuse per-anchor traversals by ``link weight x path score``.
+
+    ``anchor_results`` is a sequence of ``(weight, results)`` where ``results`` is
+    a traversal's ranked :class:`~cookix.model.QueryResult` list. Each reached
+    entity keeps its best (max) fused score and the result that produced it, so
+    its reasoning path is preserved. Max rather than sum, so an entity reachable
+    from several weak anchors (a hub) does not beat one reached cleanly from the
+    best anchor. Sorting is stable: with one anchor the order is the traversal's.
+    """
+    best: dict[str, tuple[float, object]] = {}
+    order: list[str] = []
+    for weight, results in anchor_results:
+        for r in results:
+            fused = weight * path_score(r.score)
+            prev = best.get(r.object_id)
+            if prev is None:
+                order.append(r.object_id)
+                best[r.object_id] = (fused, r)
+            elif fused > prev[0]:
+                best[r.object_id] = (fused, r)
+    ranked = sorted((best[o] for o in order), key=lambda t: -t[0])
+    return ranked[:k]
+
+
+class GraphRerankLinker:
+    """Re-rank the top ``top`` surface candidates by graph consistency.
+
+    For each candidate, the question's *other* content words (question tokens
+    minus stopwords minus the candidate's own name tokens) are matched against
+    the tokens of its 2-hop neighbourhood: neighbour entity names and the
+    relation labels on those edges, both directions. The re-rank score is the
+    surface score plus the IDF-weighted sum of matched words, so the two terms
+    share a scale. Ties keep the surface order. With ``top=1`` this is exactly
+    the surface linker.
+    """
+
+    def __init__(
+        self,
+        nodes: Iterable[str],
+        adjacency: dict[str, set[tuple[str, str]]],
+        top: int = 20,
+    ) -> None:
+        if top < 1:
+            raise ValueError("top must be >= 1")
+        self.top = top
+        self.name = f"graph-rerank-{top}"
+        self._surface = SurfaceFormLinker(nodes)
+        self._adj = adjacency
+        self._hood_cache: dict[str, frozenset[str]] = {}
+
+    def neighbourhood_tokens(self, node: str) -> frozenset[str]:
+        cached = self._hood_cache.get(node)
+        if cached is not None:
+            return cached
+        toks: set[str] = set()
+        frontier = {node}
+        seen = {node}
+        for _ in range(2):
+            nxt: set[str] = set()
+            for u in frontier:
+                for rel, v in self._adj.get(u, ()):
+                    toks.update(_TOKEN.findall(rel))
+                    if v not in seen:
+                        seen.add(v)
+                        nxt.add(v)
+                        toks.update(_TOKEN.findall(v))
+            frontier = nxt
+        out = frozenset(toks)
+        self._hood_cache[node] = out
+        return out
+
+    def rerank(self, question: str) -> list[tuple[str, float]]:
+        cands = self._surface.rank_scored(question, self.top)
+        if len(cands) <= 1:
+            return cands
+        qtoks = set(_TOKEN.findall(normalise_entity(question))) - _STOPWORDS
+        scored = []
+        for i, (node, surf) in enumerate(cands):
+            content = qtoks - set(_TOKEN.findall(node))
+            matched = content & self.neighbourhood_tokens(node)
+            bonus = sum(self._surface.idf(w) for w in matched)
+            scored.append((surf + bonus, -i, node))
+        scored.sort(reverse=True)
+        return [(n, s) for s, _, n in scored]
+
+    def link(self, question: str) -> str | None:
+        ranked = self.rerank(question)
+        return ranked[0][0] if ranked else None
+
+
+def build_adjacency(dataset) -> dict[str, set[tuple[str, str]]]:
+    """Undirected ``node -> {(relation, neighbour)}`` from a dataset's gold triples."""
+    from .datasets import _slug
+
+    adj: dict[str, set[tuple[str, str]]] = {}
+    for ex in dataset.examples:
+        for s, r, o in ex.evidences:
+            sk, ok, rel = normalise_entity(s), normalise_entity(o), _slug(r)
+            adj.setdefault(sk, set()).add((rel, ok))
+            adj.setdefault(ok, set()).add((rel, sk))
+    return adj
+
 
 class LLMEntityLinker:
     """LLM-assisted linker: shortlist with the surface linker, let Claude pick.
@@ -497,8 +653,13 @@ def make_linker(
     nodes: Iterable[str],
     entity_text: dict[str, str],
     entity_titles: dict[str, str] | None = None,
+    adjacency: dict[str, set[tuple[str, str]]] | None = None,
 ):
-    """Factory: ``"surface"`` (default), ``"bm25"``, ``"open"`` or ``"llm"``.
+    """Factory: ``"surface"`` (default), ``"bm25"``, ``"open"``, ``"llm"``,
+    ``"multi-anchor-<k>"`` or ``"graph-rerank[-<top>]"``.
+
+    The two anchor-selection arms are deterministic and LLM-free. ``graph-rerank``
+    needs ``adjacency`` (see :func:`build_adjacency`); default ``top`` is 20.
 
     ``"open"`` talks to a locally served open-weights model over an
     OpenAI-compatible endpoint (vLLM, llama.cpp, Ollama), configured with
@@ -508,6 +669,14 @@ def make_linker(
     ``ANTHROPIC_API_KEY``.
     """
     nodes = list(nodes)
+    if strategy.startswith("multi-anchor"):
+        k = int(strategy.rsplit("-", 1)[1]) if strategy != "multi-anchor" else 3
+        return MultiAnchorLinker(nodes, k=k)
+    if strategy.startswith("graph-rerank"):
+        if adjacency is None:
+            raise ValueError("graph-rerank needs the graph adjacency")
+        top = int(strategy.rsplit("-", 1)[1]) if strategy != "graph-rerank" else 20
+        return GraphRerankLinker(nodes, adjacency, top=top)
     if strategy in ("bm25", "bm25-context"):
         return ContextBM25Linker(nodes, entity_text)
     if strategy in ("open", "openmodel", "vllm"):
@@ -523,3 +692,43 @@ def make_linker(
     if strategy == "llm":
         return LLMEntityLinker(nodes)
     return SurfaceFormLinker(nodes)
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Run one arm of the anchor-selection experiment on 2Wiki (non-oracle).
+
+    ``python -m cookix.eval.linking --path dev.json --linker multi-anchor-3
+    --json out.json`` prints the markdown report and, with ``--json``, writes the
+    full report (scores, bootstrap CIs, link split) for the results record.
+    """
+    import argparse
+    import dataclasses
+    import json
+
+    from .datasets import load_2wiki, run_dataset_eval, to_markdown_dataset
+
+    ap = argparse.ArgumentParser(prog="python -m cookix.eval.linking")
+    ap.add_argument("--path", required=True, help="2WikiMultiHopQA dev.json")
+    ap.add_argument("--linker", default="surface",
+                    help="surface | multi-anchor-<k> | graph-rerank[-<top>] | bm25")
+    ap.add_argument("--k", type=int, default=10)
+    ap.add_argument("--limit", type=int, default=None,
+                    help="smoke runs only; the pre-registered run uses the full set")
+    ap.add_argument("--n-boot", type=int, default=10_000)
+    ap.add_argument("--seed", type=int, default=0, help="bootstrap seed")
+    ap.add_argument("--json", default=None, help="write the full report here")
+    args = ap.parse_args(argv)
+
+    ds = load_2wiki(args.path, limit=args.limit)
+    report = run_dataset_eval(ds, k=args.k, modes=("graph", "reasoning"),
+                              oracle_anchor=False, linker=args.linker,
+                              n_boot=args.n_boot, boot_seed=args.seed)
+    print(to_markdown_dataset(report))
+    if args.json:
+        with open(args.json, "w") as fh:
+            json.dump(dataclasses.asdict(report), fh, indent=2)
+    return 0
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())
