@@ -6,6 +6,9 @@ All notable changes to CookiX are documented here. The format follows
 
 ## [Unreleased]
 
+### Docs: truth pass
+- Figures re-stated from Isambard job 9438837 (scale 0.911 to 1.458 ms at 10⁶, 1.608 ms at 10⁷; soak 331 req/s, 0 errors; 80 crash rounds, 0 acked writes lost). The group-commit +534% did not reproduce (+254%, +260%, +404% at 16 threads on Lustre; no gain on RAM tmpfs). Flat memory is not established. The surface linker ties BM25 within noise on the full dev set (job 9502675). Older entries below are history and keep their original figures. SECURITY.md and the deployment guide now say the data directory must be writable only by the CookiX user (pickle).
+
 ### Fixed
 - **`loadtest`'s reported memory peak could be lower than its final reading.** The
   sampler thread stops at the deadline while the end reading is taken after the

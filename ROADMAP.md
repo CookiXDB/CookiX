@@ -79,8 +79,8 @@ v0.2.0 is a sub-0.1 ms micro-benchmark on a 240-object corpus. Production means
 **Done:** a scaling benchmark (`cookix eval --scale`) and a real algorithmic
 optimization — **settle-once Dijkstra** (never re-expand a node once its
 minimum-cost path is fixed) with **early-exit** on a requested target. Result:
-query latency stays **near-flat (0.897→1.490 ms) across a 1000× graph-size
-increase** (1k→10⁶ objects, job 6088982 on a GH200 node), because traversal cost
+median query latency stays **near-flat (0.911→1.458 ms) across a 1000× graph-size
+increase** (1k→10⁶ objects, job 9438837 on a GH200 node; 0.897→1.490 ms in the earlier job 6088982), because traversal cost
 is bounded by the local reachable
 frontier (degree × hops), not total N; memory ~3 KB/object.
 
@@ -301,28 +301,30 @@ the Docker workflow builds + runs + scans the image green. The exit gate is met.
   start/peak/end memory (cross-platform RSS) for leak detection. Covered by tests.
   First measured run (8 clients, 10k objects, single process): **130 req/s, 0
   errors out of 2,613, p99 ~102 ms, memory non-monotonic (no leak)**.
-- **Done: the long soak.** Job 6089743 on a GH200 node, 2 h 06 m wall:
-  **7,200 s · 16 concurrent clients · 100,000 objects · 328 req/s ·
-  2,358,636 requests · 0 errors (0.000%)** · median 44.1 ms, p95 49.3 ms,
-  p99 375.5 ms. Memory start 396 MB → end 432 MB, **+36 MB over 2.36 M
-  requests** — about 16 bytes per request. Small, but *not* literally flat, so it
-  is quoted as a number rather than as "no leak"; whether it is allocator
-  behaviour or a slow leak needs a longer run to separate.
+- **Done: the long soak.** Job 9438837 on a GH200 node: **2 h · 2.38 M requests ·
+  0 errors · 331 req/s**. RSS rose from 557.5 to 645.8 MB (about 47 MB/h). That
+  is partly or wholly the load-test harness keeping every latency sample, so it
+  does not show a server leak, and it does not show flat memory either. Flat
+  memory is **not established**. An earlier soak, job 6089743 (7,200 s, 16
+  clients, 100,000 objects, 328 req/s, 2,358,636 requests, 0 errors), grew
+  396 → 432 MB.
 - **Done: the 10⁶-object run.** 8 clients, 300 s: **316 req/s**, median 23.2 ms,
   p95 25.6 ms, p99 28.6 ms, 0 errors. Note latency is *lower* here than in the
   100 k run above — 16 clients versus 8 — so tail latency is dominated by client
   concurrency, not graph size, which matches the near-flat scale ladder.
 - **Done: induced-crash fault injection** (`ops/isambard/crash_inject.py`).
-  20 rounds, each SIGKILLing a writer mid-stream and checking every id it had
-  *acknowledged*: **20 induced crashes, 0 with data loss.** Losing an
+  Job 9438837: 80 SIGKILL rounds, each killing a writer mid-stream and checking
+  every id it had *acknowledged*: **0 acknowledged writes lost.** (An earlier run
+  did 20 rounds, also with none lost.) Losing an
   unacknowledged write is correct (no promise was made); losing an acknowledged one
   is data loss. Distinct from the existing durability tests, which truncate the WAL
   in-process and so prove replay rather than a dying process.
-- **Remaining:** disk-full injection, and a soak long enough to resolve the +36 MB.
-- **Exit gate:** ✅ **328 req/s sustained for 2 hours, 0 errors in 2.36 M requests,
-  +36 MB memory growth, zero data loss across 20 induced crashes** — reproducible
-  with `cookix loadtest --objects 100000 --workers 16 --duration 7200` and
-  `ops/isambard/crash_inject.py --rounds 20`.
+- **Remaining:** disk-full injection, and a soak that separates harness, allocator and server memory growth.
+- **Exit gate:** ✅ **331 req/s sustained for 2 hours, 0 errors in 2.38 M requests,
+  no acknowledged write lost in 80 induced crashes** (job 9438837). Memory
+  growth is reported, not claimed flat (557.5 → 645.8 MB). Reproducible with
+  `cookix loadtest --objects 100000 --workers 16 --duration 7200` and
+  `ops/isambard/crash_inject.py`.
 
 ## Phase 14 — Concurrency & write throughput *(beyond single-writer)* — ✅ GATE MET
 
@@ -331,16 +333,16 @@ the Docker workflow builds + runs + scans the image green. The exit gate is met.
   apiece; selectable via `DurableBackend(..., group_commit=True)` (default).
   Correctness holds in both modes (crash-recovery + 8-writer concurrency tests).
 - **Superseded finding.** The ~3% below was measured in a regime that did not
-  exercise the optimization. On an actual `fsync`-bound filesystem (Lustre,
-  median `fsync` **1019 µs**) group-commit is worth **+97.7% at 4 threads,
-  +131.1% at 8, and +534% at 16** — and without it, throughput *degrades* as
-  writers are added (1165 → 788 w/s from 1 to 16 threads), because each writer
-  pays its own round trip and they serialise. On a local disk (`fsync` 70 µs) the
-  gain is still +84–136% under concurrency. At one thread it is neutral, as
+  exercise the optimization. On an `fsync`-bound filesystem (Lustre), job
+  9438837 gave **+254%, +260% and +404% at 16 threads** over three repeats
+  (`fsync` 573-896 µs). An earlier run reported +97.7% at 4 threads, +131.1% at 8
+  and **+534% at 16** (`fsync` 1019 µs); the +534% did not reproduce and must not
+  be quoted. On Isambard, node-local `$LOCALDIR` is a RAM tmpfs, and there
+  group-commit gave no gain (0 to -20%). At one thread it is neutral, as
   expected: nothing to batch. Reproduce with `cookix eval --writes --path <dir>`
-  on both a local and a networked path; job run on a GH200 node. The 16-thread
-  Lustre figure is superlinear against the 8-thread one and wants repeating
-  before it is quoted as a headline.
+  on both a local and a networked path. The other figures from that earlier
+  run (throughput falling 1165 → 788 w/s as writers were added, +84-136% on
+  local disk) have no job ID recorded here and are not re-verified.
 - **Previously (kept for the record):** on that machine group-commit moved
   write throughput only **~3% (902 → 933 writes/s, 8 threads)**. The reason is
   diagnostic: the **global write lock + the GIL serialise writers**, so few
@@ -503,7 +505,7 @@ the Docker workflow builds + runs + scans the image green. The exit gate is met.
   - **bm25** (match paragraph content) — link accuracy 50.1%, hits@10 0.340.
   - oracle (given) — hits@10 0.580; BM25 *retriever* baseline — 0.386.
 - **Honest result:** the correct-signal linker lifts CookiX from *below* BM25
-  (0.340) to **parity** (0.378 vs 0.386) — and CookiX still returns the reasoning
+  (0.340) to a tie within noise on the full dev set (job 9502675: 0.371 vs BM25 0.376, overlapping intervals; the older 0.378 vs 0.386 was a 2,000-example subset) — and CookiX still returns the reasoning
   path. **Not yet an outright end-to-end win.** Entity linking is the hard cap:
   ~40% of questions start from the wrong anchor. Clearing ~70%+ link accuracy is
   what flips it.
@@ -575,10 +577,10 @@ hardening in progress." We will not relabel that prematurely.
 
 | Phase | Status | What closed it, or what is left |
 |---|---|---|
-| 7 scale | ✅ | 10⁶ objects, 0.897→1.490 ms across 1000× |
+| 7 scale | ✅ | 10⁶ objects, 0.911→1.458 ms across 1000× (job 9438837) |
 | 12 artifacts | ✅ | — |
-| 13 load & soak | ✅ | 328 req/s × 2 h, 0 errors in 2.36 M requests, 20 crashes / 0 loss |
-| 14 write throughput | ✅ | group-commit +534% on Lustre (`fsync` 1019 µs) |
+| 13 load & soak | ✅ | 331 req/s × 2 h, 0 errors in 2.38 M requests, 80 crashes / 0 loss; flat memory not established |
+| 14 write throughput | ✅ | group-commit +254% to +404% at 16 threads on Lustre (job 9438837); no gain on RAM tmpfs |
 | 15 Rust core | ❌ **premise refuted** | Built and parity-tested, but ~1.0×: traversal is 4.1% of a query |
 | 16 hardening | ◐ | All code done; **an external security review cannot be self-served** |
 | 17 distributed | ◐ | Streaming, fencing, sharding, failover — all multi-*process*; multi-node untested |

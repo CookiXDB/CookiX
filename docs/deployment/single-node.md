@@ -135,6 +135,12 @@ D.restore('/backup/cookix-latest.pkl', '/data/cookix-restored')
 Snapshots and the write-ahead log are `pickle` files. Only restore backups you
 made yourself.
 
+**Protect the data directory.** The checksum on the log catches corruption, not
+tampering. Anyone who can write to the data directory gets code execution as the
+CookiX user the next time the store loads. Make the directory (and the mounted
+volume) writable only by that user, mode `0700` or `0750`, and keep backups
+under the same rule.
+
 ## Upgrades
 
 1. Take a backup (above).

@@ -7,7 +7,7 @@ r/MachineLearning) reward candor and punish overclaiming. Attach
 
 > One rule: never claim "beats vector DBs" outright. The honest, defensible claim
 > is **"returns the reasoning path, dominant on multi-hop given the entity, here's
-> the benchmark including where it's only at parity."** That claim survives scrutiny.
+> the benchmark including where it's only a tie."** That claim survives scrutiny.
 
 ---
 
@@ -31,9 +31,9 @@ chain. `pip install cookix`, embedded, no server.
 
 Honest benchmark (this is the part I want feedback on): on 2WikiMultiHopQA, given
 the question's head entity, typed traversal hits@10 **0.58 vs BM25's 0.39**
-(+50%). End-to-end with a real lexical entity-linker it's at **parity** (0.38 vs
-0.39) — because linking the right anchor is the bottleneck (~60% accuracy). An
-LLM linker is the obvious next lever. I'm reporting parity, not victory, because
+(+50%). End-to-end with a real lexical entity-linker it's a tie within noise (0.371 vs
+BM25 0.376, full dev set, overlapping intervals) — because linking the right anchor is the bottleneck (~60% accuracy). An
+LLM linker is the obvious next lever. I'm reporting a tie, not a win, because
 that's what the data shows.
 
 What it's **not**: a vector DB replacement (use one for fuzzy semantic search), a
@@ -66,7 +66,7 @@ words. A keyword/vector search can't connect them; typed traversal returns the
 exact chain + blast radius.
 
 **4/** Honest benchmark on 2WikiMultiHopQA: given the entity, hits@10 0.58 vs
-BM25's 0.39 (+50%). End-to-end with a real entity linker it's at parity — linking
+BM25's 0.39 (+50%). End-to-end with a real entity linker it's a tie within noise, and CookiX scores 0.0 on comparison questions. Linking
 is the bottleneck. Reporting it straight, including where it's not (yet) a win.
 
 **5/** Embedded Python, durable backend, explainable by design, Apache-2.0. Solo
@@ -99,7 +99,7 @@ shows it to you.
 The honest part (I'd rather you trust the numbers than the hype): on
 2WikiMultiHopQA, given the question's entity, CookiX beats BM25 by ~50% on
 multi-hop retrieval — and returns the reasoning path a vector DB structurally
-can't. End-to-end it's currently at parity, because linking the right entity is
+can't. End-to-end it's currently a tie within noise, because linking the right entity is
 the bottleneck. I'm reporting that straight; an LLM-assisted linker is next.
 
 What it's not: a vector-DB replacement, and not (yet) distributed. It shines when
@@ -129,7 +129,7 @@ answer — something cosine similarity can't express.
 - Real demo: software supply-chain — "which services does CVE-X reach, and via
   which dependency chain?"
 - Honest 2WikiMultiHopQA result: hits@10 0.58 vs BM25 0.39 given the entity;
-  end-to-end at parity with a lexical linker (linking is the cap — LLM linker
+  end-to-end tied within noise with a lexical linker (linking is the cap — LLM linker
   next). Full reproducible eval in-repo.
 - Explicit non-goals: not a vector-DB replacement, single-node only, and the
   experimental topology/sheaf layers are *not* claimed to help retrieval yet.
