@@ -1,0 +1,10 @@
+# A PyO3 extension is a cdylib that references CPython symbols it must not link
+# statically — the host interpreter provides them at import time. On macOS the
+# linker rejects that by default ("symbol(s) not found"), so it has to be told to
+# defer resolution. Linux resolves undefined symbols in shared objects already,
+# so it needs nothing here.
+[target.x86_64-apple-darwin]
+rustflags = ["-C", "link-arg=-undefined", "-C", "link-arg=dynamic_lookup"]
+
+[target.aarch64-apple-darwin]
+rustflags = ["-C", "link-arg=-undefined", "-C", "link-arg=dynamic_lookup"]

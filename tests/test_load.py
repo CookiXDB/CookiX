@@ -31,3 +31,22 @@ def test_load_markdown_renders():
     assert "Load / soak" in md
     assert "Throughput" in md
     assert "Errors" in md
+
+
+def test_peak_memory_is_never_below_start_or_end():
+    """A 'peak' that undershoots the final reading is not a peak.
+
+    The sampler thread stops at the deadline while the end reading is taken after
+    the workers join, so a samples-only maximum can be lower than `end`. A real
+    2-hour soak printed `start 396.0 · peak 396.0 · end 432.0`, which reads as
+    "memory never rose" when it had risen by 36 MB.
+    """
+    report = run_load_test(objects=200, workers=2, duration_s=1.0, port=8973)
+    if report.mem_start_mb is None:
+        pytest.skip("no RSS available on this platform")
+    assert report.mem_peak_mb >= report.mem_start_mb
+    assert report.mem_peak_mb >= report.mem_end_mb
+    # growth stays defined as end - start, which is the leak signal.
+    assert report.mem_growth_mb == pytest.approx(
+        report.mem_end_mb - report.mem_start_mb
+    )

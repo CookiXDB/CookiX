@@ -14,17 +14,25 @@ def get_backend(kind: str = "memory", **kwargs) -> StorageBackend:
 
     Args:
         kind: ``"memory"`` (default, volatile), ``"durable"`` (crash-safe WAL +
-            atomic snapshots, pure-Python), or ``"kuzu"`` (embedded property graph).
-        **kwargs: backend-specific options (e.g. ``path`` for durable/Kùzu).
+            atomic snapshots, pure-Python), ``"sharded"`` (N durable stores with
+            independent write locks, for write parallelism), or ``"kuzu"``
+            (embedded property graph).
+        **kwargs: backend-specific options (e.g. ``path`` for durable/Kùzu/
+            sharded, ``shards=N`` for sharded).
     """
     if kind == "memory":
         return InMemoryBackend()
     if kind == "durable":
         return DurableBackend(**kwargs)
+    if kind == "sharded":
+        from .sharded import ShardedBackend
+
+        return ShardedBackend(**kwargs)
     if kind == "kuzu":
         from .kuzu_backend import KuzuBackend
 
         return KuzuBackend(**kwargs)
     raise ValueError(
-        f"unknown storage backend: {kind!r} (expected 'memory', 'durable' or 'kuzu')"
+        f"unknown storage backend: {kind!r} "
+        "(expected 'memory', 'durable', 'sharded' or 'kuzu')"
     )

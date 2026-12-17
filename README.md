@@ -306,8 +306,9 @@ does and does not mean.
 - ✅ **Deployability & security.** API-key auth, rate limiting, resource limits,
   read-only mode, metrics + health probes, a documented threat model, a hardened
   Dockerfile.
-- ✅ **Predictable performance.** Query latency stays ~2 ms from 1k→50k objects
-  (settle-once Dijkstra; pure Python, single node).
+- ✅ **Predictable performance.** Query latency goes 0.897→1.490 ms from 1k→10⁶
+  objects — 1.66× for a 1000× larger graph (settle-once Dijkstra; pure Python,
+  single node, measured on one GH200 node).
 - ✅ **Stable distribution.** Versioned Python + wire + on-disk APIs, a typed
   client, and a wheel that builds, passes `twine check`, and installs cleanly.
 
@@ -555,19 +556,31 @@ is fixed) with **early-exit** when a specific target is requested.
 
 The micro-benchmark above is on 240 objects. How does it hold as the graph grows?
 A structural stress workload — a random typed graph, out-degree 4, anchor-only
-4-hop traversals — measured with `cookix eval --scale`:
+4-hop traversals — measured with
+`cookix eval --scale --sizes 1000,10000,50000`:
 
-| objects | ingest | peak mem | median query | p95 | throughput |
-|---|---|---|---|---|---|
-| 1,000 | 0.08 s | 3 MB | 1.5 ms | 2.8 ms | ~560 q/s |
-| 10,000 | 0.9 s | 30 MB | 2.0 ms | 3.1 ms | ~460 q/s |
-| 50,000 | 6.4 s | 155 MB | 2.2 ms | 6.1 ms | ~340 q/s |
+| objects | ingest | traced peak | max RSS | median query | p95 | throughput |
+|---|---|---|---|---|---|---|
+| 1,000 | 0.04 s | 3.1 MB | 36 MB | 0.897 ms | 0.966 ms | 1078 q/s |
+| 10,000 | 0.47 s | 30.8 MB | 108 MB | 1.077 ms | 1.114 ms | 927 q/s |
+| 50,000 | 2.8 s | 157.4 MB | 468 MB | 1.221 ms | 1.343 ms | 810 q/s |
+| 200,000 | 12.6 s | 629.8 MB | 1868 MB | 1.376 ms | 1.457 ms | 728 q/s |
+| **1,000,000** | 69.1 s | 3121.5 MB | **8425 MB** | **1.490 ms** | 1.557 ms | 674 q/s |
 
-The result that matters: **query latency stays near-flat (~1.5→2.2 ms) across a
-50× increase in graph size.** Traversal cost is bounded by the *local reachable
-frontier* (degree × hops), not the total object count — which is the whole point
-of settle-once Dijkstra over a typed graph. Memory is ~3 KB/object and ingest is
-roughly linear.
+Measured on one Isambard-AI GH200 node (aarch64, Python 3.11.7), job 6088982.
+
+The result that matters: **query latency goes 0.897 → 1.490 ms across a 1000×
+increase in graph size** — a 1.66× cost for three orders of magnitude more data.
+Traversal cost is bounded by the *local reachable frontier* (degree × hops), not
+the total object count, which is the whole point of settle-once Dijkstra over a
+typed graph. p95 stays within 5% of the median at every rung, so there is no
+tail blow-up either. Memory is ~3.1 KB/object, dead linear, and ingest is
+near-linear (5× the objects from 200k → 1M costs 5.5× the time).
+
+**Provision from the RSS column, not the traced one.** `tracemalloc` counts
+Python allocations only; at 10⁶ objects the process actually resident is 8425 MB
+against a 3121 MB traced peak — 2.7× higher. Sizing a deployment from the traced
+figure would under-provision it by nearly three times.
 
 Honest scope: this is single-threaded **pure Python** on one machine. The planned
 **Rust/PyO3 hot-path core** (Phase 15 of the [roadmap](ROADMAP.md)) targets exactly
@@ -620,7 +633,7 @@ is how the leak claim is ultimately earned.
 **The road to a production `v1.0`** (full plan with exit gates in [ROADMAP.md](ROADMAP.md)):
 
 - [x] **Phase 6** — *Credibility gate.* External validation on **2WikiMultiHopQA** (`cookix eval --dataset 2wiki`): gold-triple knowledge graph vs Okapi BM25 over the same paragraphs. **hits@10 0.58 vs 0.39** (+50% rel.) and `path_match` 0.58 on 2,000 dev examples, under oracle entity-linking. *Next: HotpotQA/MuSiQue loaders + a dense-retriever baseline.*
-- [~] **Phase 7** — *Performance gate (partial).* Scaling benchmark (`cookix eval --scale`) + settle-once/early-exit Dijkstra: **query latency near-flat ~2 ms from 1k→50k objects**, ~3 KB/object. Rust/PyO3 hot-path core still **deferred** (needs a Rust toolchain not present in this environment).
+- [~] **Phase 7** — *Performance gate (partial).* Scaling benchmark (`cookix eval --scale`) + settle-once/early-exit Dijkstra: **query latency 0.897→1.490 ms from 1k→10⁶ objects**, ~3.1 KB/object. Rust/PyO3 hot-path core still **deferred** (needs a Rust toolchain not present in this environment).
 - [x] **Phase 8** — *Data-safety gate.* `durable` backend: write-ahead log (fsync-on-commit, CRC torn-write tolerance), atomic snapshots, atomic-batch transactions, thread-safe single-writer locking, backup/restore — proven by a crash-recovery, rollback, concurrency-stress and round-trip test battery.
 - [x] **Phase 9** — *Deployability gate.* API-key auth, per-client rate limiting, `k`/`max_hops`/body-size limits, read-only mode, JSON access logs, Prometheus `/metrics`, `/healthz` + `/readyz`, a documented threat model ([SECURITY.md](SECURITY.md)), and a hardened non-root `Dockerfile`. *(App hardening test-proven; the container image is provided but not build-validated in this environment.)*
 - [x] **Phase 10** — *Distribution gate.* Versioned wire API (`API_VERSION`, exposed at `/api/info`) + SemVer/deprecation policy ([API_STABILITY.md](API_STABILITY.md)), a dependency-free typed `CookixClient`, a versioned on-disk format with a migration guard, and a wheel+sdist that **build, pass `twine check`, and install+run in a clean venv**. *(Actual PyPI publish is the maintainer's step — it needs credentials and is intentionally not automated.)*

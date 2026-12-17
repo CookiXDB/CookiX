@@ -219,7 +219,17 @@ def run_load_test(
         p95_ms=_percentile(latencies, 95.0),
         p99_ms=_percentile(latencies, 99.0),
         mem_start_mb=start_mem,
-        mem_peak_mb=max(mem_samples) if mem_samples else None,
+        # Include the start and end readings in the peak. The sampler stops at
+        # the deadline while `end_mem` is read after the workers join, so a
+        # samples-only maximum can come out *below* the final value — which
+        # printed "start 396 · peak 396 · end 432" on a real 2-hour soak and would
+        # have a reader conclude memory never rose. A peak that is not a maximum
+        # over everything observed is worse than no peak at all.
+        mem_peak_mb=(
+            max([*mem_samples, *(v for v in (start_mem, end_mem) if v is not None)])
+            if (mem_samples or start_mem is not None or end_mem is not None)
+            else None
+        ),
         mem_end_mb=end_mem,
     )
 

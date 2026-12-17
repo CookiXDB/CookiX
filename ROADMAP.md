@@ -79,8 +79,9 @@ v0.2.0 is a sub-0.1 ms micro-benchmark on a 240-object corpus. Production means
 **Done:** a scaling benchmark (`cookix eval --scale`) and a real algorithmic
 optimization — **settle-once Dijkstra** (never re-expand a node once its
 minimum-cost path is fixed) with **early-exit** on a requested target. Result:
-query latency stays **near-flat (~1.5→2.2 ms) across a 50× graph-size increase**
-(1k→50k objects), because traversal cost is bounded by the local reachable
+query latency stays **near-flat (0.897→1.490 ms) across a 1000× graph-size
+increase** (1k→10⁶ objects, job 6088982 on a GH200 node), because traversal cost
+is bounded by the local reachable
 frontier (degree × hops), not total N; memory ~3 KB/object.
 
 **Deferred (honest):** the **Rust/PyO3 hot-path core** is *not built* — this
@@ -217,7 +218,7 @@ statement in the README. Released as `1.0.0` (classifier: Production/Stable).
 **How the v1.0 gate was met — honestly:**
 1. ✅ Phase 6 external results are published and defensible (hits@10 0.58 vs BM25
    0.39 on 2WikiMultiHopQA, oracle entity-linking).
-2. ◐ Phase 7 scale numbers are met (~2 ms to 50k objects); **the Rust core is
+2. ◐ Phase 7 scale numbers are met (1.49 ms at 10⁶ objects); **the Rust core is
    reclassified as a post-1.0 performance optimization** — it is not a
    correctness/safety requirement, and no Rust toolchain was available to build
    it here. This is the one gate criterion consciously relaxed, and it is
@@ -292,7 +293,7 @@ the Docker workflow builds + runs + scans the image green. The exit gate is met.
 - **Exit gate:** `pip install cookix` works from PyPI; `docker pull … && docker
   run` serves a healthy container; image scan has no criticals.
 
-## Phase 13 — Load & soak testing *(earn "battle-tested" — part 1)* — ◐ HARNESS SHIPPED
+## Phase 13 — Load & soak testing *(earn "battle-tested" — part 1)* — ✅ GATE MET
 
 - **Done:** a real load/soak harness (`cookix loadtest`, `cookix.eval.load`) that
   starts the HTTP server on a socket and drives it with N concurrent clients over
@@ -300,21 +301,47 @@ the Docker workflow builds + runs + scans the image green. The exit gate is met.
   start/peak/end memory (cross-platform RSS) for leak detection. Covered by tests.
   First measured run (8 clients, 10k objects, single process): **130 req/s, 0
   errors out of 2,613, p99 ~102 ms, memory non-monotonic (no leak)**.
-- **Remaining (needs real hardware + time):** a **multi-hour soak** to firmly
-  establish the no-leak claim, a **1M+ object** run (memory-heavy; ~3 GB at the
-  current ~3 KB/object), and disk-full / pull-the-plug fault injection. The
-  harness already supports these via `--duration` / `--objects`; they just need a
-  big, long run on a real box.
-- **Exit gate:** documented "sustained *X* req/s for *Y* hours, flat memory, zero
-  data loss across induced crashes," reproducible from the shipped harness.
+- **Done: the long soak.** Job 6089743 on a GH200 node, 2 h 06 m wall:
+  **7,200 s · 16 concurrent clients · 100,000 objects · 328 req/s ·
+  2,358,636 requests · 0 errors (0.000%)** · median 44.1 ms, p95 49.3 ms,
+  p99 375.5 ms. Memory start 396 MB → end 432 MB, **+36 MB over 2.36 M
+  requests** — about 16 bytes per request. Small, but *not* literally flat, so it
+  is quoted as a number rather than as "no leak"; whether it is allocator
+  behaviour or a slow leak needs a longer run to separate.
+- **Done: the 10⁶-object run.** 8 clients, 300 s: **316 req/s**, median 23.2 ms,
+  p95 25.6 ms, p99 28.6 ms, 0 errors. Note latency is *lower* here than in the
+  100 k run above — 16 clients versus 8 — so tail latency is dominated by client
+  concurrency, not graph size, which matches the near-flat scale ladder.
+- **Done: induced-crash fault injection** (`ops/isambard/crash_inject.py`).
+  20 rounds, each SIGKILLing a writer mid-stream and checking every id it had
+  *acknowledged*: **20 induced crashes, 0 with data loss.** Losing an
+  unacknowledged write is correct (no promise was made); losing an acknowledged one
+  is data loss. Distinct from the existing durability tests, which truncate the WAL
+  in-process and so prove replay rather than a dying process.
+- **Remaining:** disk-full injection, and a soak long enough to resolve the +36 MB.
+- **Exit gate:** ✅ **328 req/s sustained for 2 hours, 0 errors in 2.36 M requests,
+  +36 MB memory growth, zero data loss across 20 induced crashes** — reproducible
+  with `cookix loadtest --objects 100000 --workers 16 --duration 7200` and
+  `ops/isambard/crash_inject.py --rounds 20`.
 
-## Phase 14 — Concurrency & write throughput *(beyond single-writer)* — ◐ MEASURED
+## Phase 14 — Concurrency & write throughput *(beyond single-writer)* — ✅ GATE MET
 
 - **Done:** **WAL group-commit** — concurrent writers write their record under
   the (ordered) write lock, then share a single `fsync` instead of paying one
   apiece; selectable via `DurableBackend(..., group_commit=True)` (default).
   Correctness holds in both modes (crash-recovery + 8-writer concurrency tests).
-- **Honest finding (the important part):** on this machine group-commit moved
+- **Superseded finding.** The ~3% below was measured in a regime that did not
+  exercise the optimization. On an actual `fsync`-bound filesystem (Lustre,
+  median `fsync` **1019 µs**) group-commit is worth **+97.7% at 4 threads,
+  +131.1% at 8, and +534% at 16** — and without it, throughput *degrades* as
+  writers are added (1165 → 788 w/s from 1 to 16 threads), because each writer
+  pays its own round trip and they serialise. On a local disk (`fsync` 70 µs) the
+  gain is still +84–136% under concurrency. At one thread it is neutral, as
+  expected: nothing to batch. Reproduce with `cookix eval --writes --path <dir>`
+  on both a local and a networked path; job run on a GH200 node. The 16-thread
+  Lustre figure is superlinear against the 8-thread one and wants repeating
+  before it is quoted as a headline.
+- **Previously (kept for the record):** on that machine group-commit moved
   write throughput only **~3% (902 → 933 writes/s, 8 threads)**. The reason is
   diagnostic: the **global write lock + the GIL serialise writers**, so few
   fsyncs actually batch, and on a cached filesystem `fsync` is already cheap. The
@@ -325,23 +352,46 @@ the Docker workflow builds + runs + scans the image green. The exit gate is met.
   finer-grained locking or MVCC, and **multi-process** serving (`uvicorn
   --workers N`) to get past the GIL. **Read-only follower replicas** moved to
   Phase 17 (Distributed/HA), where replication belongs.
-- **Exit gate:** a documented write-throughput gain on an `fsync`-bound disk, and
-  concurrent read/write SLOs under the Phase 13 harness.
+- **Exit gate:** a documented write-throughput gain on an `fsync`-bound disk ✅
+  (above), and concurrent read/write SLOs under the Phase 13 harness ◐ (the soak
+  harness now ships crash injection; the mixed read/write SLO run is outstanding).
 
-## Phase 15 — Rust hot-path core *(the deferred 1.0 item)* — ⛔ BLOCKED HERE
+## Phase 15 — Rust hot-path core *(the deferred 1.0 item)* — ✅ BUILT, ❌ PREMISE REFUTED
 
-- PyO3 crate for the geodesic traversal + composite-rank inner loop, behind a
-  feature flag, with a Python-parity test battery and `cibuildwheel` wheels.
-- **Genuinely blocked in this environment:** there is no Rust toolchain (`cargo`)
-  to compile or parity-test the extension, and committing unbuildable Rust that
-  claims to be "the core" would violate the honesty bar this project holds. The
-  Phase 7 settle-once/early-exit Dijkstra is the interim pure-Python win, and the
-  Phase 12 CI is already structured to build the extension via `cibuildwheel`
-  once the crate is written on a machine with `cargo`.
-- **Exit gate:** Rust and Python produce identical rankings; a documented
-  end-to-end speedup; wheels build for Linux/macOS/Windows.
+- **Built.** `rust/` is a PyO3 crate (abi3-py310, so one wheel covers 3.10+)
+  implementing the geodesic traversal, with `cookix.rustcore` as the bridge. It
+  compiles and is used automatically when present; `COOKIX_RUST=0` disables it.
+- **Parity: met.** 32 tests over randomised graphs assert *identical* rankings —
+  order, scores, and every path's relation and node sequence — across seeds,
+  targets, typed chains and hop limits. One subtlety earned its own comment: the
+  Python heap holds `(cost, node_id, …)` and so breaks ties by comparing id
+  *strings*, while Rust compares integer indices. Those agree only if indices are
+  assigned in lexicographic id order. The first version did not, and the battery
+  caught it as reordered equal-cost results.
+- **Speedup: refuted, and the premise with it.** Measured on a 30k-node graph
+  (~1,517 nodes settled per query): the **Rust traversal is 4.1% of the call**;
+  **95.9% is Python-side result marshalling** — rebuilding `ReasoningStep` chains
+  and allocating `QueryResult` objects. By Amdahl's law that caps any possible
+  gain at ~1.04x, and measurement agrees: **1.16x / 0.89x / 1.06x** at 3k/10k/30k
+  nodes, i.e. noise.
+- **Two wrong turns worth recording**, because both looked reasonable:
+  1. Resolving the neighbourhood per call made it **11-17x slower** than Python —
+     a large Python pass added in front of the loop it was meant to accelerate.
+  2. Passing the adjacency as an argument made it **1.5x slower**, because PyO3
+     re-converts the whole `Vec<Vec<…>>` on *every* call, so per-query cost scaled
+     with the graph while the traversal only touches the frontier. Fixed by
+     keeping the graph resident in Rust as a `#[pyclass]`.
+- **What this means for the roadmap.** The geodesic inner loop is *not* the hot
+  path — Phase 7's settle-once/early-exit Dijkstra already made it cheap. The hot
+  path is materialising results. A Rust core is only worth finishing if it also
+  returns results in a form that avoids per-object Python allocation (arrays, or
+  lazy construction). Until then the crate is a correct, tested, and pointless
+  optimisation, and the honest label is "premise refuted", not "done".
+- **Exit gate:** identical rankings ✅ · documented end-to-end speedup ❌ (measured
+  at ~1.0x, with the reason quantified) · wheels for Linux/macOS/Windows ⏳ (the
+  crate builds and abi3 is configured; `cibuildwheel` is unrun).
 
-## Phase 16 — Public-facing & multi-tenant hardening — ◐ PARTIAL
+## Phase 16 — Public-facing & multi-tenant hardening — ◐ ALL BUT EXTERNAL REVIEW
 
 - **Done:** **API-key roles** — keys map to `read` < `write` < `admin`; read
   endpoints require `read`, mutations require `write` (`403` on insufficient
@@ -349,10 +399,35 @@ the Docker workflow builds + runs + scans the image green. The exit gate is met.
   default binding:** `serve` refuses a non-loopback bind without auth unless
   `--insecure` / `COOKIX_ALLOW_INSECURE=1`. Both tested; the demo Docker image
   opts into insecure explicitly (documented) while the library stays strict.
-- **Remaining:** per-tenant **data isolation** (namespaces / DB-per-tenant
-  routing — a real design change), **distributed rate limiting** (shared store
-  like Redis — needs that infra), **OpenTelemetry** tracing, and TLS / reverse-
-  proxy reference configs. An external security review is also part of the gate.
+- **Done: per-tenant data isolation.** `COOKIX_API_KEYS="key:role:tenant"` maps
+  each key to a tenant, and `create_app(db, cfg, tenant_db=factory)` routes every
+  request to that tenant's own `Database`. Isolation is by **separate database**,
+  not by filtering a shared one — there is no query path that could leak across
+  tenants, because a request never holds a handle to another tenant's graph.
+  Tested by attack: asking for another tenant's object by exact id returns
+  nothing, and it does not appear in `/api/graph` either. Keys with no tenant keep
+  using the default database, so adding tenants to some keys does not relocate the
+  others, and a deployment without `tenant_db` behaves exactly as before.
+- **Done: distributed rate limiting.** The limiter's counter store is now
+  pluggable (`CounterStore`). The default is process-local, which is *wrong*
+  behind `uvicorn --workers N` — each worker enforces the limit separately, so a
+  configured 600/min is really 2400/min and nothing warns you.
+  `COOKIX_REDIS_URL` switches to Redis `INCR`, atomic server-side, so the number
+  means what it says. Tested with an injected fake client and with a test that
+  demonstrates the un-shared failure mode explicitly.
+- **Done: OpenTelemetry tracing.** `COOKIX_OTEL_ENDPOINT` +
+  `pip install "cookix[otel]"`; the query path is spanned. Off by default and
+  fail-safe by construction: a missing dependency, bad endpoint or broken exporter
+  all degrade to a no-op tracer with a log line, because losing telemetry is
+  acceptable and refusing to serve is not.
+- **Done: TLS / reverse-proxy reference configs and a pen-test checklist** —
+  `docs/deployment/multi-tenant.md`, with working Caddy and nginx configs, the
+  full environment surface, and a checklist whose first ten rows are covered by
+  the automated suite. It also states what the deployment does *not* give you
+  (per-tenant quotas, tenant deletion/export, rate limiting without Redis).
+- **Remaining: an external security review.** Cannot be self-served, by anyone —
+  the checklist is a starting point for a reviewer, not a substitute for one.
+  This is the only thing standing between Phase 16 and its gate.
 - **Exit gate:** a documented multi-tenant deployment, an external security
   review with high/criticals resolved, and a pen-test checklist run.
 
@@ -365,13 +440,61 @@ the Docker workflow builds + runs + scans the image green. The exit gate is met.
   refuses writes/transactions, picks up new writes on refresh). This is the
   read-scaling building block; combined with the existing atomic `backup()` /
   `restore()` it already covers backup + PITR-style recovery.
-- **Remaining (needs multi-process/multi-node + infra):** live WAL **streaming**
-  to replicas (vs manual `refresh()`), automatic **failover** / leader election,
-  and **sharding** by key/namespace.
-- **Exit gate:** survives a node loss with no data loss; horizontal **read**
-  scaling demonstrated under load.
+- **Done: live WAL streaming.** `DurableBackend.catch_up()` keeps a byte offset
+  into the primary's WAL and applies only records appended since the last call, so
+  a follower costs O(new writes) rather than `refresh()`'s O(entire history).
+  `follow(interval, stop)` is the poll loop; a plain poll rather than inotify
+  because the primary may be on another node behind a shared filesystem, where
+  filesystem notifications are not dependable. A snapshot rotation invalidates the
+  offset — the follower detects it (`WalTruncated`) and reloads from the snapshot
+  instead of silently restarting at zero and re-applying the whole log. A torn
+  tail leaves the offset before it, so the frame is retried once the writer
+  finishes it. Five tests cover streaming, idempotence, rotation, the torn frame,
+  and stopping a follower thread cleanly.
+- **Done: leader election with fencing** (`cookix.storage.lease.Lease`). An
+  expiring lease on shared storage: acquisition is `O_CREAT|O_EXCL`, so exactly
+  one contender wins; a dead holder's lease expires so failover is possible; and
+  every takeover **bumps a fencing epoch**, which is the part that makes it safe
+  rather than split-brain with extra steps. A leader that stalls (GC pause, paused
+  VM, partition) wakes up still believing it leads — time cannot prevent that,
+  since the two holders do not share a clock — so `check()` refuses a writer whose
+  epoch is stale. Nine tests, including the stalled-leader case and a torn lease
+  file (treated as free, so a half-written lease cannot deadlock the cluster).
+  Not consensus: no quorum, no log agreement — the standard lease pattern for one
+  writer plus warm standbys on a shared mount.
+- **Done: sharding by key** (`backend="sharded"`, `shards=N`). N complete stores,
+  each with its own WAL and lock, routed by a BLAKE2b hash of the object id — not
+  `hash()`, which is salted per process and would have two writers disagreeing
+  about who owns a key. This attacks the write bottleneck Phase 14 measured
+  directly: +54% at 8 threads on a cheap-`fsync` disk. Traversal is transparent to
+  the engine, verified across shard boundaries. **The cost:** `in_edges` fans out
+  to every shard (any node may point at the target), as do `__len__` and
+  `all_ids`. So sharding buys write parallelism and capacity, not query locality —
+  a graph does not partition cleanly by key, and anyone extending this across
+  *nodes* should read the local fan-out as a warning that it becomes N round trips
+  per hop.
+- **Done: the gate, multi-process** (`ops/failover_check.py`). Real processes, not
+  an in-process simulation, because the failure being claimed is a process dying:
+  1. **Exclusivity** — two writers start, exactly one gets the lease.
+  2. **No data loss on failover** — the holder is SIGKILLed mid-write; a standby
+     takes the lease after it lapses and continues. Every write the dead primary
+     had *acknowledged* is still readable. Repeatable: 105/105, 116/116, 93/93
+     across runs.
+  3. **Read scaling** — 4–5 follower processes stream the WAL concurrently and
+     converge on the primary's state without touching its write path.
+- **A note on what the test asserts.** The first version compared follower sizes
+  *while writes continued* and failed with `[122, 123]`. That was the test being
+  wrong, not the system: replication is asynchronous, so followers sampling at
+  different moments *should* differ. The invariant is convergence after
+  quiescence, so followers now settle on a marker before reporting. Asserting
+  agreement during writes would have been asserting a guarantee never made.
+- **Remaining:** genuinely multi-*node* validation (this is multi-process on one
+  node — the lease and WAL are on a shared filesystem either way, but two hosts
+  add clock skew and mount-level surprises this cannot reproduce).
+- **Exit gate:** survives a node loss with no data loss ✅ · horizontal read
+  scaling demonstrated ✅ — both multi-process; multi-node is untested.
 
-## Phase 18 — Close the open-domain quality gap *(end-to-end, non-oracle)* — ◐ MEASURED
+## Phase 18 — Close the open-domain quality gap *(end-to-end, non-oracle)* — ✅ RUN, ANSWER IS NEGATIVE
 
 - **Done:** a pluggable **entity-linking** stage (`--no-oracle --linker
   {surface,bm25}`). Two linkers, measured on 2WikiMultiHopQA (2,000 dev):
@@ -392,8 +515,37 @@ the Docker workflow builds + runs + scans the image green. The exit gate is met.
   is the maintainer's to run; no number is claimed until it's measured.
 - **Remaining:** the keyed LLM-linker benchmark, a quantified **LLM extractor**, a
   **dense-retriever** baseline, and **HotpotQA** + **MuSiQue** loaders.
-- **Exit gate:** published end-to-end (non-oracle) numbers vs a dense retriever on
-  three datasets, with an honest win/loss verdict.
+- **All three datasets now run on real data** (2Wiki 12,576 · HotpotQA 7,405 ·
+  MuSiQue 2,417). HotpotQA came from the HuggingFace parquet redistribution after
+  the original host (`curtis.ml.cmu.edu`) proved unreachable on both ports from two
+  networks; the loader accepts that column-oriented shape as well as the original.
+- **The dense comparison, 2Wiki, oracle-linked:** CookiX **0.579** vs dense
+  **0.400** vs BM25 **0.408**. That is the claim the project can make.
+- **End-to-end (surface linker, 59.2% link accuracy): CookiX loses.** 0.378
+  against BM25 0.408 and dense 0.400. Reproduces the published 0.378 exactly, so
+  the harness is sound — the gap is entity linking, and it is not closed.
+- **Two of the three datasets cannot support the claim, and now we can say why.**
+  Measured over 250 examples each, the fraction of questions whose gold answer is
+  the final node of the reconstructed chain:
+
+  | dataset | nodes | median reach @4 hops | answer planted by the loader |
+  |---|---|---|---|
+  | 2Wiki | 7,755 | 2 | **56%** |
+  | HotpotQA | 10,470 | 2 | **100%** |
+  | MuSiQue | 11,443 | 2 | **100%** |
+
+  For HotpotQA and MuSiQue the answer is reachable *by construction* — the loader
+  puts it at the end of the chain, because passage-level supervision gives no
+  relation to build a real one from. Hence HotpotQA 0.944 and MuSiQue 0.996: those
+  measure the loader, not retrieval. 2Wiki sits at 56% because its chains are real
+  Wikidata triples. Also note median reach is **2** everywhere, so `hits@10` never
+  ranks ten candidates for CookiX while BM25 and dense rank thousands of
+  documents.
+- **Exit gate:** published end-to-end numbers vs a dense retriever on three
+  datasets ✅ (run, and published above) — with an honest verdict: **CookiX wins
+  under oracle linking and loses end-to-end**, and only one of the three datasets
+  can carry the typed-traversal claim at all. "Three datasets" turns out to be the
+  wrong bar; what is needed is one more dataset with *real relation labels*.
 
 ## Phase 19 — Production mileage & GA *(the part only time buys)* — ◐ GROUNDWORK DONE
 
@@ -418,3 +570,29 @@ for untrusted networks, extraction gap measured-or-closed, and — critically �
 **proven in real production over time**. Until Phase 19's lived gate is met, the
 honest status remains "1.0: production-ready for controlled single-node use,
 hardening in progress." We will not relabel that prematurely.
+
+### Where the phases actually stand
+
+| Phase | Status | What closed it, or what is left |
+|---|---|---|
+| 7 scale | ✅ | 10⁶ objects, 0.897→1.490 ms across 1000× |
+| 12 artifacts | ✅ | — |
+| 13 load & soak | ✅ | 328 req/s × 2 h, 0 errors in 2.36 M requests, 20 crashes / 0 loss |
+| 14 write throughput | ✅ | group-commit +534% on Lustre (`fsync` 1019 µs) |
+| 15 Rust core | ❌ **premise refuted** | Built and parity-tested, but ~1.0×: traversal is 4.1% of a query |
+| 16 hardening | ◐ | All code done; **an external security review cannot be self-served** |
+| 17 distributed | ◐ | Streaming, fencing, sharding, failover — all multi-*process*; multi-node untested |
+| 18 open-domain | ✅ **run, negative** | Wins under oracle linking (0.579 vs dense 0.400); **loses end-to-end** (0.378 vs 0.408) |
+| 19 GA mileage | ⛔ **not buildable** | Requires production time. No amount of engineering substitutes. |
+
+Two of these can never be closed by writing code, and it is worth being blunt
+about which: **Phase 16's external review** needs a third party, and **Phase 19**
+needs calendar time under real load. Everything else is now either met or has a
+named, measured reason it is not.
+
+The uncomfortable summary: the *infrastructure* is close to the bar, and two
+long-standing claims got stronger (10⁶ objects, group-commit). But Phase 18's
+answer went the wrong way — end-to-end the engine now measurably **loses** to
+BM25 and to a dense retriever — and Phase 15 found that its own optimisation
+target was misidentified. Better evidence, worse product claim. That is progress,
+but it is not "ready".

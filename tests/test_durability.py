@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import pickle
 import threading
+import time
 
 import pytest
 
@@ -247,3 +248,129 @@ def test_database_transaction_via_durable_backend(tmp_path):
     assert len(db) == 2
     results = db.query(anchor="umbrella", relation="prevents", mode="graph")
     assert results and results[0].object_id == "rain"
+
+
+# --------------------------------------------------------------------------- #
+# Streaming replication (Phase 17). `refresh()` rebuilds from the snapshot plus
+# the entire WAL, which is O(history) every call. `catch_up()` keeps a byte
+# offset and reads forward, so a follower costs O(new writes) — the difference
+# between a point-in-time reload and a live follower.
+# --------------------------------------------------------------------------- #
+def test_catch_up_applies_only_new_records(tmp_path):
+    from cookix.model import KnowledgeObject
+    from cookix.storage.durable import DurableBackend
+
+    path = str(tmp_path / "db")
+    primary = DurableBackend(path)
+    for i in range(5):
+        primary.put(KnowledgeObject(id=f"k{i}", content=f"v{i}"))
+
+    follower = DurableBackend(path, read_only=True)
+    assert len(follower) == 5
+
+    for i in range(5, 9):
+        primary.put(KnowledgeObject(id=f"k{i}", content=f"v{i}"))
+    assert follower.catch_up() == 4          # only the four new ones
+    assert len(follower) == 9
+    assert follower.catch_up() == 0          # idempotent: nothing new
+    assert len(follower) == 9
+
+    primary.put(KnowledgeObject(id="k9", content="v9"))
+    assert follower.catch_up() == 1
+    assert follower.get("k9") is not None
+
+
+def test_catch_up_survives_a_snapshot_rotation(tmp_path):
+    """Folding the WAL into a snapshot invalidates the follower's byte offset.
+
+    Reading forward cannot work — the bytes are gone — and silently restarting at
+    offset 0 would re-apply the whole log over state the follower already has. It
+    must detect the rotation and reload from the snapshot instead.
+    """
+    from cookix.model import KnowledgeObject
+    from cookix.storage.durable import DurableBackend
+
+    path = str(tmp_path / "db")
+    primary = DurableBackend(path)
+    for i in range(4):
+        primary.put(KnowledgeObject(id=f"k{i}", content=f"v{i}"))
+
+    follower = DurableBackend(path, read_only=True)
+    assert len(follower) == 4
+
+    primary.put(KnowledgeObject(id="k4", content="v4"))
+    primary.snapshot()                       # folds the WAL and truncates it
+    primary.put(KnowledgeObject(id="k5", content="v5"))
+
+    assert follower.catch_up() == -1         # -1 signals "reloaded, not streamed"
+    assert len(follower) == 6
+    assert follower.get("k5") is not None
+    # And streaming resumes normally afterwards.
+    primary.put(KnowledgeObject(id="k6", content="v6"))
+    assert follower.catch_up() == 1
+    assert follower.get("k6") is not None
+
+
+def test_read_records_from_never_returns_a_partial_frame(tmp_path):
+    """A torn tail must leave the offset before it, so the frame is retried."""
+    from cookix.storage.wal import WriteAheadLog
+
+    p = tmp_path / "w.log"
+    wal = WriteAheadLog(p)
+    wal.append({"op": "put", "id": "a"})
+    wal.append({"op": "put", "id": "b"})
+    good = p.stat().st_size
+
+    records, offset = WriteAheadLog.read_records_from(p, 0)
+    assert len(records) == 2 and offset == good
+
+    # Simulate a crash mid-append: a truncated third frame.
+    wal.append({"op": "put", "id": "c"})
+    full = p.read_bytes()
+    p.write_bytes(full[: good + 6])          # header plus a few payload bytes
+
+    records, offset = WriteAheadLog.read_records_from(p, good)
+    assert records == []                     # the partial frame is not returned
+    assert offset == good                    # and the offset did not advance
+
+
+def test_follow_streams_until_stopped(tmp_path):
+    """`follow()` is a poll loop a caller can shut down without killing a thread."""
+    import threading
+
+    from cookix.model import KnowledgeObject
+    from cookix.storage.durable import DurableBackend
+
+    path = str(tmp_path / "db")
+    primary = DurableBackend(path)
+    primary.put(KnowledgeObject(id="seed", content="s"))
+    follower = DurableBackend(path, read_only=True)
+
+    stop = threading.Event()
+    applied: list[int] = []
+    t = threading.Thread(
+        target=lambda: applied.append(follower.follow(interval=0.02, stop=stop))
+    )
+    t.start()
+    for i in range(6):
+        primary.put(KnowledgeObject(id=f"s{i}", content=f"v{i}"))
+    # Give the loop time to see them, then stop it.
+    for _ in range(100):
+        if len(follower) >= 7:
+            break
+        time.sleep(0.02)
+    stop.set()
+    t.join(timeout=5)
+    assert not t.is_alive(), "follow() ignored its stop event"
+    assert len(follower) == 7
+    assert applied and applied[0] >= 6
+
+
+def test_catch_up_and_refresh_are_rejected_on_a_primary(tmp_path):
+    from cookix.storage.durable import DurableBackend
+
+    primary = DurableBackend(str(tmp_path / "db"))
+    with pytest.raises(RuntimeError, match="read-only replicas"):
+        primary.catch_up()
+    with pytest.raises(RuntimeError, match="read-only replicas"):
+        primary.refresh()

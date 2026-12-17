@@ -38,6 +38,7 @@ only what the residual can actually see.
 
 from __future__ import annotations
 
+import hashlib
 import random
 import re
 from bisect import bisect_left, bisect_right
@@ -87,8 +88,7 @@ def text_stalks(
     def column(token: str) -> np.ndarray:
         vec = proj.get(token)
         if vec is None:
-            token_seed = (hash((seed, token)) & 0xFFFFFFFF) ^ seed
-            vec = np.random.default_rng(token_seed).normal(size=dim)
+            vec = np.random.default_rng(_token_seed(seed, token)).normal(size=dim)
             proj[token] = vec
         return vec
 
@@ -291,19 +291,52 @@ def residual(chain: Chain, stalks: dict[str, np.ndarray], map_fn) -> float | Non
     return float(np.linalg.norm(composed - xb) / denom)
 
 
+def _token_seed(seed: int, token: str) -> int:
+    """A per-token RNG seed that is stable across processes.
+
+    This used to be ``hash((seed, token))``, but :func:`hash` on a ``str`` is
+    salted per interpreter process (PYTHONHASHSEED), so every token's projection
+    vector — and therefore every stalk, every residual and every AUC the probe
+    reports — silently depended on *which process* computed it. Two runs of the
+    same command with the same ``seed`` could disagree wildly (a placeholder
+    pooled AUC of 0.0 in one process and 1.0 in another). BLAKE2b is stable
+    across processes, platforms and Python versions, which is what "derived
+    deterministically from the token" has to mean for a reproducible benchmark.
+    """
+    digest = hashlib.blake2b(f"{seed}:{token}".encode(), digest_size=8).digest()
+    return int.from_bytes(digest, "little") & 0xFFFFFFFF
+
+
+# Residuals closer than this are the same number as far as this statistic is
+# concerned: they differ only by floating-point noise, not by discrimination.
+_TIE_REL_TOL = 1e-9
+_TIE_ABS_TOL = 1e-12
+
+
 def auc(positive: list[float], negative: list[float]) -> float:
     """P(positive scores lower than negative), ties counted as half. Lower = coherent.
 
     0.5 is chance. Rank-based (Mann-Whitney U), so it is threshold-free.
+
+    Ties are matched to a tolerance rather than exactly. As a rank statistic this
+    is a *step* function of its inputs, so a pair separated by one ULP scores a
+    whole unit differently from an exact tie (which scores half) — on a small
+    sample that moves the pooled AUC by a visible step. Since the residuals come
+    from an SVD whose reduction order BLAS does not guarantee run to run, exact
+    tie detection made the reported AUC unstable. A tolerance makes the statistic
+    depend on discrimination the data actually supports.
     """
     if not positive or not negative:
         return float("nan")
     ordered = sorted(negative)
     total = 0.0
     for p in positive:
-        greater = len(ordered) - bisect_right(ordered, p)
-        equal = bisect_right(ordered, p) - bisect_left(ordered, p)
-        total += greater + 0.5 * equal
+        tol = max(_TIE_ABS_TOL, _TIE_REL_TOL * abs(p))
+        # Negatives above p beyond the tolerance count as a win; those within it
+        # are ties and score half, as an exact match always did.
+        first_tie = bisect_left(ordered, p - tol)
+        past_tie = bisect_right(ordered, p + tol)
+        total += (len(ordered) - past_tie) + 0.5 * (past_tie - first_tie)
     return total / (len(positive) * len(ordered))
 
 

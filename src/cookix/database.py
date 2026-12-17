@@ -279,12 +279,13 @@ def connect(
 
     Args:
         name: database name/path. For the Kùzu backend this is the on-disk path.
-        backend: ``"memory"`` (default) or ``"kuzu"`` (durable).
+        backend: ``"memory"`` (default), ``"durable"``, ``"sharded"`` (pass
+            ``shards=N``) or ``"kuzu"``.
         config: engine tuning (composite-distance weights, max hops, …).
         extractor: relation/intent extractor (defaults to rule-based).
         **backend_kwargs: forwarded to the backend factory.
     """
-    if backend in ("kuzu", "durable") and name and "path" not in backend_kwargs:
+    if backend in ("kuzu", "durable", "sharded") and name and "path" not in backend_kwargs:
         backend_kwargs["path"] = name
     storage = get_backend(backend, **backend_kwargs)
     return Database(storage=storage, config=config, extractor=extractor)
