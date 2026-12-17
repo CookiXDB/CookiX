@@ -1,0 +1,81 @@
+# CookiX single-node example. See docs/deployment/single-node.md.
+#
+# Setup (the key lives in a file, never in this YAML or in the environment):
+#   mkdir -p secrets
+#   python3 -c 'import secrets; print(secrets.token_urlsafe(32))' > secrets/cookix_api_key
+#   chmod 700 secrets && chmod 444 secrets/cookix_api_key   # uid 10001 in the container must read it
+#   docker compose up -d --build
+#
+# The server reads COOKIX_API_KEY from the environment only, so the command below
+# loads it from the mounted secret file and then starts the server. If the file is
+# missing or empty the container exits instead of serving without auth.
+
+services:
+  cookix:
+    build: .
+    image: cookix:local
+    restart: unless-stopped
+
+    # Run as the image's unprivileged user (uid 10001) with a locked-down container.
+    user: "10001:10001"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+
+    # Publish on loopback only; put a TLS reverse proxy in front (see the guide).
+    ports:
+      - "127.0.0.1:8000:8000"
+
+    environment:
+      COOKIX_RATE_LIMIT_RPM: "600"
+      # /metrics is NOT covered by the API key (see SECURITY.md), so it is off here.
+      # Set to "1" only if the port stays on loopback / the proxy blocks /metrics.
+      COOKIX_METRICS: "0"
+
+    secrets:
+      - cookix_api_key
+
+    volumes:
+      - cookix-data:/data
+
+    # Durable store (write-ahead log + snapshots) on the named volume. The stock
+    # `cookix serve` entry point only loads an in-memory demo, so serve() is called
+    # directly with a durable database.
+    command:
+      - sh
+      - -c
+      - |
+        [ -s /run/secrets/cookix_api_key ] || { echo "cookix_api_key secret is missing or empty" >&2; exit 1; }
+        COOKIX_API_KEY="$$(cat /run/secrets/cookix_api_key)"
+        export COOKIX_API_KEY
+        exec python -c "
+        import cookix
+        from cookix.server import serve
+        serve(db=cookix.connect('/data/cookix', backend='durable'), host='0.0.0.0', port=8000)
+        "
+
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/readyz', timeout=2).status==200 else 1)"
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+
+    # Ceilings, not measured requirements: size them from your own data.
+    mem_limit: 2g
+    cpus: 2.0
+    pids_limit: 256
+
+secrets:
+  cookix_api_key:
+    file: ./secrets/cookix_api_key
+
+volumes:
+  cookix-data:

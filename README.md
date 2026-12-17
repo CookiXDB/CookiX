@@ -306,8 +306,9 @@ does and does not mean.
 - ✅ **Deployability & security.** API-key auth, rate limiting, resource limits,
   read-only mode, metrics + health probes, a documented threat model, a hardened
   Dockerfile.
-- ✅ **Predictable performance.** Query latency stays ~2 ms from 1k→50k objects
-  (settle-once Dijkstra; pure Python, single node).
+- ✅ **Predictable performance.** Median query latency goes 0.911→1.458 ms from 1k→10⁶
+  objects (job 9438837), a 1.6× cost for a 1000× larger graph (settle-once Dijkstra; pure Python,
+  single node, measured on one GH200 node; 10⁷ objects: median 1.608 ms, peak RSS 80 GiB).
 - ✅ **Stable distribution.** Versioned Python + wire + on-disk APIs, a typed
   client, and a wheel that builds, passes `twine check`, and installs cleanly.
 
@@ -438,9 +439,11 @@ The story, stated without spin:
 - **A correct-signal linker matters and is measurable.** Matching entity *names*
   against the *question* (surface linker) beats matching paragraph content (BM25
   linker): link accuracy 50.1% → **59.5%**, end-to-end hits@10 0.340 → **0.378**.
-- **That lifts CookiX from *losing* to *parity* with BM25 (0.378 vs 0.386) — and
-  it still returns the reasoning path BM25 cannot.** But it is **not yet an
-  outright end-to-end win.**
+- **On the full 2Wiki dev set the surface linker ties BM25, within noise.**
+  Job 9502675: CookiX 0.371 [0.362, 0.380] vs BM25 0.376 [0.367, 0.384]; the
+  intervals overlap. Only the improved-anchor arms beat BM25, and CookiX scores
+  0.0 on comparison questions. It still returns the reasoning path BM25 cannot,
+  but it is **not an end-to-end win.**
 - **Entity linking is the hard cap.** ~40% of questions still start from the wrong
   anchor and can't recover. Clearing ~70%+ link accuracy is what flips the result.
 - **An LLM-assisted linker now ships** (`--linker llm`, needs `cookix[llm]` + an
@@ -453,7 +456,7 @@ The story, stated without spin:
   cookix eval --dataset 2wiki --path dev.json --no-oracle --linker llm --k 10
   ```
 
-We report parity, not victory, because that's what the data shows today.
+We report a tie within noise, not a win, because that's what the data shows today.
 
 ### Extraction quality is the multi-hop ceiling
 
@@ -555,19 +558,31 @@ is fixed) with **early-exit** when a specific target is requested.
 
 The micro-benchmark above is on 240 objects. How does it hold as the graph grows?
 A structural stress workload — a random typed graph, out-degree 4, anchor-only
-4-hop traversals — measured with `cookix eval --scale`:
+4-hop traversals — measured with
+`cookix eval --scale --sizes 1000,10000,50000`:
 
-| objects | ingest | peak mem | median query | p95 | throughput |
-|---|---|---|---|---|---|
-| 1,000 | 0.08 s | 3 MB | 1.5 ms | 2.8 ms | ~560 q/s |
-| 10,000 | 0.9 s | 30 MB | 2.0 ms | 3.1 ms | ~460 q/s |
-| 50,000 | 6.4 s | 155 MB | 2.2 ms | 6.1 ms | ~340 q/s |
+| objects | ingest | traced peak | max RSS | median query | p95 | throughput |
+|---|---|---|---|---|---|---|
+| 1,000 | 0.04 s | 3.1 MB | 36 MB | 0.897 ms | 0.966 ms | 1078 q/s |
+| 10,000 | 0.47 s | 30.8 MB | 108 MB | 1.077 ms | 1.114 ms | 927 q/s |
+| 50,000 | 2.8 s | 157.4 MB | 468 MB | 1.221 ms | 1.343 ms | 810 q/s |
+| 200,000 | 12.6 s | 629.8 MB | 1868 MB | 1.376 ms | 1.457 ms | 728 q/s |
+| **1,000,000** | 69.1 s | 3121.5 MB | **8425 MB** | **1.490 ms** | 1.557 ms | 674 q/s |
 
-The result that matters: **query latency stays near-flat (~1.5→2.2 ms) across a
-50× increase in graph size.** Traversal cost is bounded by the *local reachable
-frontier* (degree × hops), not the total object count — which is the whole point
-of settle-once Dijkstra over a typed graph. Memory is ~3 KB/object and ingest is
-roughly linear.
+Measured on one Isambard-AI GH200 node (aarch64, Python 3.11.7), job 6088982 (an earlier run). The later run, job 9438837, gave a median of 0.911 ms at 1k and 1.458 ms at 10⁶ (peak RSS 8.3 GiB), and 1.608 ms at 10⁷ (peak RSS 80 GiB). Its full per-rung table is not copied here.
+
+The result that matters: **query latency goes 0.897 → 1.490 ms across a 1000×
+increase in graph size** (job 6088982; 0.911 → 1.458 ms in job 9438837) — a 1.6× cost for three orders of magnitude more data.
+Traversal cost is bounded by the *local reachable frontier* (degree × hops), not
+the total object count, which is the whole point of settle-once Dijkstra over a
+typed graph. p95 stays within 5% of the median at every rung, so there is no
+tail blow-up either. Memory is ~3.1 KB/object, dead linear, and ingest is
+near-linear (5× the objects from 200k → 1M costs 5.5× the time).
+
+**Provision from the RSS column, not the traced one.** `tracemalloc` counts
+Python allocations only; at 10⁶ objects the process actually resident is 8425 MB
+against a 3121 MB traced peak — 2.7× higher. Sizing a deployment from the traced
+figure would under-provision it by nearly three times.
 
 Honest scope: this is single-threaded **pure Python** on one machine. The planned
 **Rust/PyO3 hot-path core** (Phase 15 of the [roadmap](ROADMAP.md)) targets exactly
@@ -586,10 +601,10 @@ over a long run, whether memory leaks. A representative short run (8 clients,
 | throughput | ~130 req/s (single process) |
 | errors | **0 / 2,613** |
 | latency | median 59 ms · p95 84 ms · p99 102 ms |
-| memory | start 106 MB → peak 130 → end 123 (non-monotonic, no leak) |
+| memory | start 106 MB → peak 130 → end 123 (non-monotonic over a short run; says nothing about leaks) |
 
 The signals that matter: **zero dropped requests** under sustained concurrency,
-a **bounded tail** (p99 ~100 ms), and **no runaway memory**. The ~130 req/s is the
+a **bounded tail** (p99 ~100 ms), and **no runaway memory in this short run**. The 2-hour soak (job 9438837: 2.38 M requests, 0 errors, 331 req/s) did not show flat memory: RSS rose from 557.5 to 645.8 MB (about 47 MB/h), partly or wholly the load-test harness keeping every latency sample. Flat memory is not established. The ~130 req/s is the
 honest ceiling of a *single* synchronous Python process with connection-per-
 request clients — production throughput comes from running multiple workers
 (`uvicorn --workers N`, process-level parallelism past the GIL) and is the subject
@@ -620,7 +635,7 @@ is how the leak claim is ultimately earned.
 **The road to a production `v1.0`** (full plan with exit gates in [ROADMAP.md](ROADMAP.md)):
 
 - [x] **Phase 6** — *Credibility gate.* External validation on **2WikiMultiHopQA** (`cookix eval --dataset 2wiki`): gold-triple knowledge graph vs Okapi BM25 over the same paragraphs. **hits@10 0.58 vs 0.39** (+50% rel.) and `path_match` 0.58 on 2,000 dev examples, under oracle entity-linking. *Next: HotpotQA/MuSiQue loaders + a dense-retriever baseline.*
-- [~] **Phase 7** — *Performance gate (partial).* Scaling benchmark (`cookix eval --scale`) + settle-once/early-exit Dijkstra: **query latency near-flat ~2 ms from 1k→50k objects**, ~3 KB/object. Rust/PyO3 hot-path core still **deferred** (needs a Rust toolchain not present in this environment).
+- [~] **Phase 7** — *Performance gate (partial).* Scaling benchmark (`cookix eval --scale`) + settle-once/early-exit Dijkstra: **median query latency 0.911→1.458 ms from 1k→10⁶ objects** (job 9438837), ~3.1 KB/object traced. Rust/PyO3 hot-path core still **deferred** (needs a Rust toolchain not present in this environment).
 - [x] **Phase 8** — *Data-safety gate.* `durable` backend: write-ahead log (fsync-on-commit, CRC torn-write tolerance), atomic snapshots, atomic-batch transactions, thread-safe single-writer locking, backup/restore — proven by a crash-recovery, rollback, concurrency-stress and round-trip test battery.
 - [x] **Phase 9** — *Deployability gate.* API-key auth, per-client rate limiting, `k`/`max_hops`/body-size limits, read-only mode, JSON access logs, Prometheus `/metrics`, `/healthz` + `/readyz`, a documented threat model ([SECURITY.md](SECURITY.md)), and a hardened non-root `Dockerfile`. *(App hardening test-proven; the container image is provided but not build-validated in this environment.)*
 - [x] **Phase 10** — *Distribution gate.* Versioned wire API (`API_VERSION`, exposed at `/api/info`) + SemVer/deprecation policy ([API_STABILITY.md](API_STABILITY.md)), a dependency-free typed `CookixClient`, a versioned on-disk format with a migration guard, and a wheel+sdist that **build, pass `twine check`, and install+run in a clean venv**. *(Actual PyPI publish is the maintainer's step — it needs credentials and is intentionally not automated.)*
@@ -631,8 +646,8 @@ Explicitly **out of scope for v1.0**: distributed clustering/sharding, a hosted 
 **Road to fully production-hardened (post-1.0).** v1.0 is production-ready for a *controlled single-node* deployment; making it safe for public-internet / multi-tenant / high-scale use is a further eight phases (12–19), each with a hard exit gate — see [ROADMAP.md](ROADMAP.md#road-to-fully-production-hardened-post-10):
 
 - [x] **Phase 12** — **`pip install cookix` works — live on [PyPI](https://pypi.org/project/cookix/) (1.1.0)**, published via OIDC trusted publishing on the `v1.1.0` tag. The `Docker` workflow builds → runs → smoke-tests `/healthz` → Trivy-scans (green); the `Release` workflow builds + clean-venv-verifies the wheel + publishes. Gate met.
-- [~] **Phase 13** — Load/soak harness **shipped** (`cookix loadtest`): real server + concurrent clients, throughput/tail-latency/error-rate + memory sampling for leak detection. First run: **0 errors**, p99 ~100 ms, no leak. *Remaining: a multi-hour soak and a 1M-object run on real hardware.*
-- [~] **Phase 14** — WAL **group-commit** shipped (`group_commit=` toggle, correctness-tested). Honest finding: only ~3% here — the **single-writer lock + GIL**, not fsync, is the write bottleneck; real write-scaling needs finer-grained locking + multi-process serving. (Read replicas moved to Phase 17.)
+- [~] **Phase 13** — Load/soak harness **shipped** (`cookix loadtest`): real server + concurrent clients, throughput/tail-latency/error-rate + memory sampling for leak detection. Soak, job 9438837: 2.38 M requests over 2 h, **0 errors**, 331 req/s; RSS 557.5 → 645.8 MB (about 47 MB/h, partly or wholly the harness), so flat memory is not established.
+- [~] **Phase 14** — WAL **group-commit** shipped (`group_commit=` toggle, correctness-tested). On Isambard Lustre (job 9438837) it gave +254%, +260% and +404% at 16 threads over three repeats; on node-local RAM tmpfs it gave no gain (0 to -20%). The earlier ~3% was measured where fsync was cheap, and an earlier +534% did not reproduce. (Read replicas moved to Phase 17.)
 - [ ] **Phase 15** — Rust/PyO3 hot-path core. **Genuinely blocked here:** no Rust toolchain in this environment to compile or parity-test it, and I will not commit unbuildable code claiming to be a core. The settle-once/early-exit Dijkstra (Phase 7) is the interim pure-Python win; the CI cibuildwheel matrix (Phase 12) is ready to build the extension once written on a machine with `cargo`.
 - [~] **Phase 16** — **API-key roles** (read/write/admin) + **secure-by-default binding** (refuse public bind without auth) shipped and tested. *Remaining: per-tenant data isolation, distributed rate limiting (Redis), OpenTelemetry tracing, TLS reference configs.*
 - [~] **Phase 17** — **Read-only follower replicas** shipped (`backend="durable", read_only=True` + `refresh()`): a replica loads snapshot + WAL tail, refuses writes, and refreshes to follow the primary — the read-scaling building block. *Remaining: live WAL streaming, automatic failover, sharding.*

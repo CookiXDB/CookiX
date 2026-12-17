@@ -30,7 +30,7 @@ or `rate_limited_total` (client misbehaving or under-provisioned limit).
 
 ### Memory growth
 1. Confirm with the soak harness: `cookix loadtest --duration 1800 --objects 50000`
-   and watch the memory columns. Flat/non-monotonic = healthy.
+   and watch the memory columns. Non-monotonic is a good sign, but a rising line is not proof of a leak either: in the 2-hour soak (job 9438837) RSS rose about 47 MB/h, partly or wholly from the load-test harness keeping every latency. Flat memory is not established.
 2. Memory scales with object count (~3 KB/object). If it tracks data growth, it's
    capacity, not a leak — add memory or shard (post-1.0).
 

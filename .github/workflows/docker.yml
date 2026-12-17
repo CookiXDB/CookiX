@@ -34,7 +34,7 @@ jobs:
 
       - name: Run container and smoke-test /healthz
         run: |
-          docker run -d --name cookix -p 8000:8000 cookix:ci
+          docker run -d --name cookix -p 8000:8000 -e COOKIX_API_KEY=ci-smoke-test-key cookix:ci
           for i in $(seq 1 30); do
             if curl -fsS http://127.0.0.1:8000/healthz; then
               echo "healthy"; break

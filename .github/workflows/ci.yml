@@ -8,6 +8,7 @@ on:
 jobs:
   test:
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -62,3 +63,38 @@ jobs:
         run: |
           cookix eval --perf
           cookix eval --scale
+
+  supply-chain:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # Runtime dependencies only (no dev extras, no dense: it pulls torch).
+      - name: Install runtime dependencies
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/pip install ".[topology,sheaf,server,kuzu,llm,redis,otel]"
+      # The scanners live in their own venv so they are not audited as if
+      # they were part of the shipped dependency set.
+      - name: Install scanners
+        run: |
+          python -m venv .tools
+          .tools/bin/pip install --upgrade pip pip-audit bandit
+      - name: pip-audit (installed runtime dependencies)
+        run: |
+          SITE=$(.venv/bin/python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')
+          .tools/bin/pip-audit --path "$SITE" --skip-editable
+      # Fails on any medium or high finding except the two rule families below.
+      # They are real findings that are known and not yet fixed (see the PR that
+      # added this job); they are skipped here so new findings still fail the
+      # build, and the next step prints them on every run so they stay visible.
+      #   B301  pickle.load on snapshot/WAL files (storage/{wal,durable,memory}.py)
+      #   B310  urllib.urlopen on operator-supplied URLs (client.py, eval/{linking,load}.py)
+      - name: bandit (medium and high, known findings skipped)
+        run: .tools/bin/bandit -r src -ll --skip B301,B310
+      - name: bandit (known findings, informational)
+        continue-on-error: true
+        run: .tools/bin/bandit -r src -ll -t B301,B310

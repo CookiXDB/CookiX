@@ -33,6 +33,16 @@ _LEN = struct.Struct(">I")  # 4-byte big-endian frame length
 _CRC = struct.Struct(">I")  # 4-byte big-endian CRC32 trailer
 
 
+class WalTruncated(RuntimeError):
+    """The log was rotated out from under a follower's byte offset.
+
+    Raised rather than silently restarting from zero: a follower that resumed at
+    offset 0 after a rotation would re-apply the whole log on top of state it
+    already has, which is wasteful at best and wrong if any record is not
+    idempotent. The caller reloads the snapshot instead.
+    """
+
+
 class WriteAheadLog:
     """Append-only, fsync-on-commit, torn-write-tolerant record log."""
 
@@ -84,11 +94,39 @@ class WriteAheadLog:
         Used by recovery and by read-only replicas, which must not hold a writable
         handle on the primary's log.
         """
+        return WriteAheadLog.read_records_from(path, 0)[0]
+
+    @staticmethod
+    def read_records_from(path: str | Path, offset: int) -> tuple[list[Any], int]:
+        """Read fully-durable records starting at byte ``offset``.
+
+        Returns the records and the offset just past the last **complete** one, so
+        a follower can resume from there instead of replaying the whole log. This
+        is what makes streaming replication O(new bytes) rather than O(log).
+
+        The offset must always land on a frame boundary, which is why only the
+        returned value should ever be fed back in. A partial or CRC-failing tail
+        stops the read and leaves the offset before it, so the next call retries
+        that frame once the writer has finished it — the same torn-write tolerance
+        recovery relies on, applied continuously.
+        """
         path = Path(path)
         if not path.exists():
-            return []
+            return [], 0
+        size = path.stat().st_size
+        if offset > size:
+            # The log shrank: a snapshot was folded and the WAL truncated. The
+            # caller's offset refers to bytes that no longer exist, so it has to
+            # rebuild from the snapshot rather than resume.
+            raise WalTruncated(
+                f"WAL at {path} is {size} bytes but the follower is at {offset}; "
+                "the log was rotated and the follower must reload the snapshot"
+            )
+        if offset == size:
+            return [], offset
         records: list[Any] = []
         with open(path, "rb") as fh:
+            fh.seek(offset)
             data = fh.read()
         off, n = 0, len(data)
         while off + _LEN.size <= n:
@@ -103,7 +141,7 @@ class WriteAheadLog:
                 break
             records.append(pickle.loads(payload))
             off = end + _CRC.size
-        return records
+        return records, offset + off
 
     def replay(self) -> list[Any]:
         """Return every fully-durable record, stopping at the first torn frame."""

@@ -26,8 +26,8 @@ multi-tenant service.
   read-only key cannot write (`403`).
 - **Accidental public exposure** — `serve` refuses to bind a non-loopback
   interface without auth unless you explicitly pass `--insecure` /
-  `COOKIX_ALLOW_INSECURE=1`. (The demo Docker image sets this flag on purpose;
-  set an API key for any real deployment.)
+  `COOKIX_ALLOW_INSECURE=1`. The Docker image no longer sets this flag, so a
+  container that binds `0.0.0.0` without an API key exits at start-up.
 - **Request floods** — `COOKIX_RATE_LIMIT_RPM` enables a per-client fixed-window
   rate limiter returning `429`.
 - **Resource-exhausting queries** — `k` and `max_hops` are clamped to configured
@@ -39,21 +39,28 @@ multi-tenant service.
 
 ### Known limitations (be explicit)
 
-- **Defaults are open.** With no config, the server has no auth and no rate
-  limit — convenient for the demo UI, unsafe to expose directly. Always set an
-  API key and a rate limit (or front it with a reverse proxy) for any networked
-  deployment.
-- **Body-size check uses `Content-Length`.** A chunked request without that
-  header bypasses the middleware cap; set a body limit at your reverse
-  proxy/ingress as defence in depth.
+- **Plain `cookix serve` is open on loopback.** It binds `127.0.0.1` by default
+  and, with no config, has no auth and no rate limit. That suits the demo UI on
+  your own machine. A non-loopback bind is refused without an API key unless you
+  pass `--insecure` / `COOKIX_ALLOW_INSECURE=1`; the Docker image gives you the
+  same refusal. Set an API key and a rate limit (or front it with a reverse
+  proxy) for any networked deployment.
 - **Rate limiting is per-process and in-memory.** It does not coordinate across
   replicas; multi-node rate limiting is out of scope for the single-node v1.0.
-- **`/metrics` and `/api/info` are unauthenticated** (object counts, version,
-  relation vocabulary). Disable metrics with `COOKIX_METRICS=0` if that matters,
+- **`/metrics` and `/api/info` are unauthenticated by default** (object counts,
+  version, relation vocabulary). Set `COOKIX_METRICS_AUTH=1` to require the same
+  credentials as the rest of the API, disable metrics with `COOKIX_METRICS=0`,
   or restrict them at the proxy.
-- **On-disk format uses `pickle`.** Snapshots and the write-ahead log are local,
-  trusted files written by CookiX itself — never a deserialization surface for
-  external input. Do not load a snapshot/WAL from an untrusted source.
+- **On-disk format uses `pickle`.** Snapshots and the write-ahead log load with
+  `pickle` (`storage/wal.py`, `durable.py`, `memory.py`). The WAL checksum (CRC)
+  detects corruption; it does not prove who wrote the file. Anyone who can write
+  to the data directory can run code as the CookiX user when the store loads. The
+  data directory must be writable only by the CookiX user. Never load a
+  snapshot or WAL from an untrusted source.
+- **Operator-supplied URLs are not scheme-checked (low risk).** `client.py`,
+  `eval/linking.py` and `eval/load.py` pass operator-supplied URLs to
+  `urllib.request.urlopen` without checking the scheme. These are values the
+  operator sets, not request input, so the risk is low.
 
 ## Data handling
 

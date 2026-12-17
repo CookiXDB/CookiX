@@ -28,6 +28,10 @@ from .corpus import synthetic_corpus
 
 DEFAULT_MODES = ("graph", "topo", "sheaf", "reasoning")
 
+# The default scale ladder. Kept modest so `cookix eval --scale` stays a
+# minute-scale command on a laptop; pass `--sizes` to climb higher.
+DEFAULT_SCALE_SIZES = (1_000, 5_000, 20_000)
+
 # A small typed-relation vocabulary for the scale graph generator.
 _SCALE_RELATIONS = ("causes", "prevents", "part_of", "similar_to", "depends_on")
 
@@ -191,7 +195,7 @@ def _scale_graph(n_objects: int, avg_degree: int, seed: int) -> list[dict]:
 
 
 def run_scale_benchmark(
-    sizes: tuple[int, ...] = (1_000, 5_000, 20_000),
+    sizes: tuple[int, ...] = DEFAULT_SCALE_SIZES,
     avg_degree: int = 4,
     seed: int = 0,
     n_queries: int = 200,

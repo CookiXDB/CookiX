@@ -14,6 +14,22 @@ import argparse
 from . import __version__, sheaf, topology
 
 
+def _size_list(raw: str) -> tuple[int, ...]:
+    """Parse ``--sizes 1000,10000,50000`` into a tuple of object counts."""
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    if not parts:
+        raise argparse.ArgumentTypeError("--sizes needs at least one object count")
+    try:
+        sizes = tuple(int(p) for p in parts)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"--sizes must be comma-separated integers (got {raw!r})"
+        ) from exc
+    if any(n < 1 for n in sizes):
+        raise argparse.ArgumentTypeError("--sizes object counts must be >= 1")
+    return sizes
+
+
 def _cmd_info(_: argparse.Namespace) -> int:
     topo = "available" if topology.AVAILABLE else 'not installed (pip install "cookix[topology]")'
     print(f"CookiX {__version__} - topological-relational memory database")
@@ -82,16 +98,39 @@ def _cmd_eval(args: argparse.Namespace) -> int:
         print(to_markdown_sheaf_probe(report))
         return 0
 
+    if args.linker_recall:
+        from .eval import load_2wiki, load_hotpotqa, load_musique
+        from .eval.linking import shortlist_recall, to_markdown_recall
+
+        if not args.path:
+            print("error: --linker-recall requires --path to the dataset JSON")
+            return 2
+        loaders = {"2wiki": load_2wiki, "hotpotqa": load_hotpotqa,
+                   "musique": load_musique}
+        ds = loaders[args.dataset or "2wiki"](args.path, limit=args.limit)
+        print(to_markdown_recall(shortlist_recall(ds, achieved=args.achieved)))
+        return 0
+
     if args.dataset:
-        from .eval import load_2wiki, run_dataset_eval, to_markdown_dataset
+        from .eval import (
+            load_2wiki,
+            load_hotpotqa,
+            load_musique,
+            run_dataset_eval,
+            to_markdown_dataset,
+        )
 
         if not args.path:
             print("error: --dataset requires --path to the dataset JSON "
                   "(e.g. 2WikiMultiHopQA dev.json). See ROADMAP.md Phase 6.")
             return 2
-        ds = load_2wiki(args.path, limit=args.limit)
+        loaders = {"2wiki": load_2wiki, "hotpotqa": load_hotpotqa,
+                   "musique": load_musique}
+        ds = loaders[args.dataset](args.path, limit=args.limit)
         report = run_dataset_eval(ds, k=args.k, oracle_anchor=not args.no_oracle,
-                                  linker=args.linker)
+                                  linker=args.linker, dense=args.dense,
+                                  dense_model=args.dense_model,
+                                  dense_device=args.dense_device)
         print(to_markdown_dataset(report))
         return 0
 
@@ -103,10 +142,24 @@ def _cmd_eval(args: argparse.Namespace) -> int:
         ))
         return 0
 
-    if args.scale:
-        from .eval import run_scale_benchmark, to_markdown_scale
+    if args.writes:
+        from .eval import run_write_benchmark, to_markdown_writes
 
-        print(to_markdown_scale(run_scale_benchmark(seed=args.seed)))
+        if not args.path:
+            print("error: --writes requires --path to a directory on the "
+                  "filesystem you want to measure (the point is comparing a "
+                  "local path against a networked one).")
+            return 2
+        print(to_markdown_writes(run_write_benchmark(
+            args.path, writes_per_thread=args.writes_per_thread,
+        )))
+        return 0
+
+    if args.scale:
+        from .eval import DEFAULT_SCALE_SIZES, run_scale_benchmark, to_markdown_scale
+
+        sizes = args.sizes or DEFAULT_SCALE_SIZES
+        print(to_markdown_scale(run_scale_benchmark(seed=args.seed, sizes=sizes)))
         return 0
 
     if args.sheaf:
@@ -193,17 +246,47 @@ def main(argv: list[str] | None = None) -> int:
                     help="run the learned-sheaf residual ablation instead of retrieval")
     ev.add_argument("--perf", action="store_true",
                     help="time the query engine per ablation mode instead of scoring")
+    ev.add_argument("--writes", action="store_true",
+                    help="benchmark write throughput, group-commit vs single-commit, "
+                         "at --path (payoff depends on fsync cost, so compare a "
+                         "local path against a networked one)")
+    ev.add_argument("--writes-per-thread", type=int, default=200,
+                    help="writes per thread for --writes (default: 200)")
     ev.add_argument("--scale", action="store_true",
                     help="benchmark build/latency/memory as the graph grows")
-    ev.add_argument("--dataset", choices=["2wiki"],
-                    help="evaluate on an external multi-hop QA dataset vs BM25")
+    ev.add_argument("--sizes", type=_size_list, default=None, metavar="N[,N…]",
+                    help="with --scale: object counts to measure, comma-separated "
+                         "(default: 1000,5000,20000)")
+    ev.add_argument("--dataset", choices=["2wiki", "hotpotqa", "musique"],
+                    help="evaluate on an external multi-hop QA dataset vs BM25. "
+                         "Only 2wiki has relation labels; hotpotqa and musique "
+                         "chains are rebuilt from passage supervision, so they "
+                         "report hits@k/MRR but not path_match")
     ev.add_argument("--path", help="path to the dataset JSON (with --dataset)")
     ev.add_argument("--limit", type=int, default=None,
                     help="cap the number of dataset examples (with --dataset)")
     ev.add_argument("--no-oracle", action="store_true",
                     help="with --dataset: link the anchor (no oracle entity-linking)")
-    ev.add_argument("--linker", choices=["surface", "bm25", "llm"], default="surface",
-                    help="with --no-oracle: entity-linking strategy (llm needs an API key)")
+    ev.add_argument("--linker", choices=["surface", "bm25", "open", "llm"],
+                    default="surface",
+                    help="with --no-oracle: entity-linking strategy. 'open' uses a "
+                         "locally served open-weights model over an OpenAI-compatible "
+                         "endpoint (COOKIX_OPEN_BASE_URL / COOKIX_OPEN_MODEL) — no key, "
+                         "no per-call cost; 'llm' is the hosted path and needs an API key")
+    ev.add_argument("--linker-recall", action="store_true",
+                    help="measure recall@k of the candidate generator — separates "
+                         "'the shortlist is the ceiling' from 'the picker is weak'")
+    ev.add_argument("--achieved", type=float, default=None,
+                    help="with --linker-recall: a picker's measured link accuracy, "
+                         "to show the headroom it left")
+    ev.add_argument("--dense", action="store_true",
+                    help="with --dataset: also score a dense bi-encoder baseline "
+                         '(the vector-DB family; needs pip install "cookix[dense]")')
+    ev.add_argument("--dense-model", default="sentence-transformers/all-MiniLM-L6-v2",
+                    help="encoder for --dense (default: all-MiniLM-L6-v2)")
+    ev.add_argument("--dense-device", default=None, metavar="DEV",
+                    help="device for --dense, e.g. cuda — the one part of the "
+                         "benchmark a GPU helps")
     ev.set_defaults(func=_cmd_eval)
 
     lt = sub.add_parser("loadtest", help="load/soak-test the HTTP server with concurrent clients")

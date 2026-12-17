@@ -11,7 +11,9 @@ Run with ``cookix serve`` (see :mod:`cookix.cli`).
 
 from __future__ import annotations
 
+import hashlib
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -27,10 +29,78 @@ from .security import (
     extract_key,
     log_request,
 )
+from .tracing import get_tracer
 
 _LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 
 _STATIC_DIR = Path(__file__).parent / "static"
+
+
+class _BodyLimitMiddleware:
+    """Cap the request body by the bytes actually received, not by a header.
+
+    ``Content-Length`` is only a hint (and absent on chunked uploads), so the cap
+    is enforced on the streamed byte count; a declared oversize length is still
+    rejected up front without reading anything.
+    """
+
+    def __init__(self, app: Any, max_bytes: int, on_reject: Callable[[str], None]) -> None:
+        self.app = app
+        self.max_bytes = max_bytes
+        self.on_reject = on_reject
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        started = False
+        cut_off = False
+
+        async def _send(message: Any) -> None:
+            nonlocal started
+            if cut_off:  # we already answered 413; discard whatever the app says next
+                return
+            if message["type"] == "http.response.start":
+                started = True
+            await send(message)
+
+        async def _reject() -> None:
+            nonlocal started
+            self.on_reject(scope.get("path", ""))
+            body = b"request body too large"
+            started = True
+            await send({"type": "http.response.start", "status": 413, "headers": [
+                (b"content-type", b"text/plain; charset=utf-8"),
+                (b"content-length", str(len(body)).encode()),
+                (b"connection", b"close"),
+            ]})
+            await send({"type": "http.response.body", "body": body})
+
+        declared = dict(scope.get("headers") or []).get(b"content-length", b"")
+        if declared.isdigit() and int(declared) > self.max_bytes:
+            await _reject()
+            return
+
+        seen = 0
+
+        async def _receive() -> Any:
+            nonlocal seen, cut_off
+            if cut_off:
+                return {"type": "http.disconnect"}
+            message = await receive()
+            if message["type"] == "http.request":
+                seen += len(message.get("body", b""))
+                if seen > self.max_bytes:
+                    # The framework turns exceptions raised while reading the body
+                    # into a 400, so answer here and tell the app the client is gone.
+                    if not started:
+                        await _reject()
+                    cut_off = True
+                    return {"type": "http.disconnect"}
+            return message
+
+        await self.app(scope, _receive, _send)
 
 
 def _serialize_graph(db: Database) -> dict[str, Any]:
@@ -105,7 +175,11 @@ def _serialize_result(r: QueryResult) -> dict[str, Any]:
     }
 
 
-def create_app(db: Database, config: ServerConfig | None = None) -> Any:
+def create_app(
+    db: Database,
+    config: ServerConfig | None = None,
+    tenant_db: Callable[[str], Database] | None = None,
+) -> Any:
     """Build a FastAPI app bound to ``db``.
 
     Imported lazily so the core library has no hard dependency on FastAPI;
@@ -114,6 +188,14 @@ def create_app(db: Database, config: ServerConfig | None = None) -> Any:
     ``config`` carries the operational policy (auth, rate limiting, resource
     limits, read-only, metrics). It defaults to :meth:`ServerConfig.from_env`, so
     all protections are off unless explicitly enabled — the demo UI just works.
+
+    ``tenant_db`` turns the server multi-tenant: given a tenant name (resolved
+    from the presented API key via ``COOKIX_API_KEYS="key:role:tenant"``) it
+    returns that tenant's :class:`~cookix.database.Database`. Isolation is by
+    *separate database*, not by filtering a shared one — there is no query path
+    that could leak across tenants, because a request never holds a handle to
+    another tenant's graph. Keys with no tenant configured keep using ``db``, so
+    adding tenants to some keys does not relocate the others.
     """
     try:
         from fastapi import Body, Depends, FastAPI, Header, HTTPException, Request
@@ -127,26 +209,64 @@ def create_app(db: Database, config: ServerConfig | None = None) -> Any:
 
     cfg = config or ServerConfig.from_env()
     metrics = Metrics()
-    limiter = RateLimiter(cfg.rate_limit_rpm)
+    # A shared counter store makes the configured limit mean what it says behind
+    # `uvicorn --workers N`; without one, each worker enforces it separately.
+    counter_store = None
+    if cfg.redis_url:
+        from .security import RedisCounterStore
+
+        counter_store = RedisCounterStore(cfg.redis_url)
+    limiter = RateLimiter(cfg.rate_limit_rpm, store=counter_store)
+    tracer = get_tracer(cfg.otel_endpoint)
 
     app = FastAPI(title="CookiX", version=_version())
 
+    _tenant_cache: dict[str, Database] = {}
+
+    def _db_for(provided: str | None) -> Database:
+        """The database this key may see. Never another tenant's."""
+        if tenant_db is None:
+            return db
+        tenant = cfg.tenant_for(provided)
+        if tenant is None:
+            return db
+        existing = _tenant_cache.get(tenant)
+        if existing is None:
+            existing = tenant_db(tenant)
+            _tenant_cache[tenant] = existing
+        return existing
+
+    def tenant_db_dep(
+        authorization: str | None = Header(default=None),
+        x_api_key: str | None = Header(default=None),
+    ) -> Database:
+        """Resolve this request's database from its API key.
+
+        Header params rather than the raw ``Request`` for the same reason
+        :func:`require` uses them: under ``from __future__ import annotations`` the
+        endpoint annotations are strings, and FastAPI resolves them against module
+        globals — where the lazily-imported ``Request`` does not exist, so it would
+        be treated as a missing query parameter.
+        """
+        return _db_for(_provided_key(authorization, x_api_key))
+
     def _client(request: Request) -> str:
+        """Identity for rate limiting.
+
+        A presented key only earns its own bucket once it validates; anything
+        else (no key, a wrong key, auth off) is limited per client IP, so
+        rotating made-up keys cannot mint fresh budgets. The bucket name is a
+        digest, so the access log never carries part of a real key.
+        """
         key = extract_key(request.headers)
-        if key:
-            return f"key:{key[:8]}"
+        if key and cfg.auth_enabled and cfg.role_for(key) is not None:
+            return "key:" + hashlib.sha256(key.encode()).hexdigest()[:16]
         return request.client.host if request.client else "unknown"
 
     @app.middleware("http")
     async def _ops_middleware(request: Request, call_next):
         start = time.perf_counter()
         client = _client(request)
-
-        # Body-size cap (reject before reading the payload).
-        clen = request.headers.get("content-length")
-        if clen and clen.isdigit() and int(clen) > cfg.max_body_bytes:
-            metrics.observe(request.url.path, 413, 0.0)
-            return PlainTextResponse("request body too large", status_code=413)
 
         # Rate limit.
         allowed, retry = limiter.check(client)
@@ -165,6 +285,13 @@ def create_app(db: Database, config: ServerConfig | None = None) -> Any:
             metrics.observe(request.url.path, response.status_code, elapsed)
         log_request(request.method, request.url.path, response.status_code, elapsed, client)
         return response
+
+    # Outermost, so an oversized body is cut off before anything else sees it.
+    app.add_middleware(
+        _BodyLimitMiddleware,
+        max_bytes=cfg.max_body_bytes,
+        on_reject=lambda path: metrics.observe(path, 413, 0.0),
+    )
 
     def _provided_key(authorization: str | None, x_api_key: str | None) -> str | None:
         if authorization and authorization.lower().startswith("bearer "):
@@ -198,8 +325,25 @@ def create_app(db: Database, config: ServerConfig | None = None) -> Any:
 
     read_auth = [Depends(require("read"))]
     write_auth = [Depends(require("write"))]
+    # Off by default (backward compatible); COOKIX_METRICS_AUTH=1 gates the two
+    # endpoints that reveal object counts and the relation vocabulary.
+    info_auth = read_auth if cfg.metrics_auth else []
 
-    @app.get("/api/info")
+    def _bounded_k_hops(payload: dict, default_k: int = 5) -> tuple[int, int | None]:
+        """Clamp ``k`` / ``max_hops`` to the configured ceilings (422 if not integers)."""
+        try:
+            k = max(1, min(int(payload.get("k", default_k)), cfg.max_k))
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=422, detail="k must be an integer") from None
+        max_hops = payload.get("max_hops")
+        if max_hops is not None:
+            try:
+                max_hops = max(1, min(int(max_hops), cfg.max_hops_limit))
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=422, detail="max_hops must be an integer") from None
+        return k, max_hops
+
+    @app.get("/api/info", dependencies=info_auth)
     def info() -> dict[str, Any]:
         from .. import relations
         from ..client import API_VERSION
@@ -227,23 +371,24 @@ def create_app(db: Database, config: ServerConfig | None = None) -> Any:
             raise HTTPException(status_code=503, detail="database not ready") from None
         return {"status": "ready", "objects": n}
 
-    @app.get("/metrics")
+    @app.get("/metrics", dependencies=info_auth)
     def metrics_endpoint() -> Any:
         if not cfg.enable_metrics:
             raise HTTPException(status_code=404, detail="metrics disabled")
         return PlainTextResponse(metrics.render_prometheus())
 
     @app.get("/api/graph", dependencies=read_auth)
-    def graph() -> dict[str, Any]:
-        return _serialize_graph(db)
+    def graph(rdb: Database = Depends(tenant_db_dep)) -> dict[str, Any]:
+        return _serialize_graph(rdb)
 
     @app.get("/api/sheaf", dependencies=read_auth)
-    def sheaf_geometry() -> dict[str, Any]:
+    def sheaf_geometry(rdb: Database = Depends(tenant_db_dep)) -> dict[str, Any]:
         """Stalks as 3D unit vectors + the edges connecting them."""
-        return _serialize_sheaf(db, dim=3)
+        return _serialize_sheaf(rdb, dim=3)
 
     @app.post("/api/sheaf/trace", dependencies=read_auth)
-    def sheaf_trace(payload: dict = Body(...)) -> dict[str, Any]:
+    def sheaf_trace(payload: dict = Body(...),
+                    rdb: Database = Depends(tenant_db_dep)) -> dict[str, Any]:
         """Carry an object's stalk along a reasoning path, step by step.
 
         Resolves a path from ``anchor`` to ``target`` (via graph traversal, or a
@@ -262,6 +407,20 @@ def create_app(db: Database, config: ServerConfig | None = None) -> Any:
         if anchor is None:
             return {"error": "anchor is required"}
 
+        k, max_hops = _bounded_k_hops(payload)
+        if relation_chain is not None:
+            if not isinstance(relation_chain, list) or not all(
+                isinstance(r, str) for r in relation_chain
+            ):
+                raise HTTPException(
+                    status_code=422, detail="relation_chain must be a list of strings"
+                )
+            if len(relation_chain) > cfg.max_hops_limit:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"relation_chain longer than the {cfg.max_hops_limit}-hop limit",
+                )
+
         if relation_chain:
             chain = list(relation_chain)
             path = []
@@ -269,7 +428,7 @@ def create_app(db: Database, config: ServerConfig | None = None) -> Any:
             for r in chain:
                 path.append({"source": cur, "relation": r, "target": "?"})
         else:
-            results = db.query(anchor=anchor, target=target, mode="graph")
+            results = rdb.query(anchor=anchor, target=target, mode="graph", k=k, max_hops=max_hops)
             if not results:
                 return {"anchor": anchor, "target": target, "path": [], "steps": [],
                         "residual": None, "error": "no path found"}
@@ -281,13 +440,13 @@ def create_app(db: Database, config: ServerConfig | None = None) -> Any:
             chain = [s.relation for s in best.path]
             target = best.object_id
 
-        v = _sheaf_stalk(db, anchor, dim)
+        v = _sheaf_stalk(rdb, anchor, dim)
         steps = [{"relation": None, "label": anchor, "vector": v.tolist()}]
         for step, r in zip(path, chain, strict=True):
             v = sheaf.restriction_map(r, dim) @ v
             steps.append({"relation": r, "label": step.get("target", "?"), "vector": v.tolist()})
 
-        target_stalk = _sheaf_stalk(db, target, dim) if target else None
+        target_stalk = _sheaf_stalk(rdb, target, dim) if target else None
         residual = None
         if target_stalk is not None:
             denom = float(np.linalg.norm(target_stalk)) or 1.0
@@ -303,38 +462,34 @@ def create_app(db: Database, config: ServerConfig | None = None) -> Any:
         }
 
     @app.post("/api/insert", dependencies=write_auth)
-    def insert(payload: dict = Body(...)) -> dict[str, str]:
+    def insert(payload: dict = Body(...),
+               rdb: Database = Depends(tenant_db_dep)) -> dict[str, str]:
         if cfg.read_only:
             raise HTTPException(status_code=403, detail="server is read-only")
         document = payload.get("document", payload)
         if not isinstance(document, dict):
             raise HTTPException(status_code=422, detail="document must be an object")
-        obj_id = db.insert(document)
+        obj_id = rdb.insert(document)
         return {"id": obj_id}
 
     @app.post("/api/query", dependencies=read_auth)
-    def query(payload: dict = Body(...)) -> dict[str, Any]:
+    def query(payload: dict = Body(...),
+              rdb: Database = Depends(tenant_db_dep)) -> dict[str, Any]:
         # Clamp resource-bounding parameters so one request cannot ask the engine
         # to do unbounded work.
-        try:
-            k = max(1, min(int(payload.get("k", 5)), cfg.max_k))
-        except (TypeError, ValueError):
-            raise HTTPException(status_code=422, detail="k must be an integer") from None
-        max_hops = payload.get("max_hops")
-        if max_hops is not None:
-            try:
-                max_hops = max(1, min(int(max_hops), cfg.max_hops_limit))
-            except (TypeError, ValueError):
-                raise HTTPException(status_code=422, detail="max_hops must be an integer") from None
-        results = db.query(
-            payload.get("query"),
-            anchor=payload.get("anchor"),
-            relation=payload.get("relation"),
-            target=payload.get("target"),
-            k=k,
-            mode=payload.get("mode", "reasoning"),
-            max_hops=max_hops,
-        )
+        k, max_hops = _bounded_k_hops(payload)
+        with tracer.span("cookix.query", mode=str(payload.get("mode", "reasoning")),
+                         k=k, has_anchor=bool(payload.get("anchor"))) as sp:
+            results = rdb.query(
+                payload.get("query"),
+                anchor=payload.get("anchor"),
+                relation=payload.get("relation"),
+                target=payload.get("target"),
+                k=k,
+                mode=payload.get("mode", "reasoning"),
+                max_hops=max_hops,
+            )
+            sp.set_attribute("results", len(results))
         return {"results": [_serialize_result(r) for r in results]}
 
     @app.get("/")
